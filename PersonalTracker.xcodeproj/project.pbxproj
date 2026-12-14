@@ -57,6 +57,7 @@
 		E152772A41EC77C60ECA034A /* DemoData.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CD7FB35F3A2358D885B4A7B /* DemoData.swift */; };
 		E273F642AC1B2BC0DD5C845A /* HealthConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D13FA92DDB16DAD02C42ACF /* HealthConstants.swift */; };
 		E2CF14277A94F2ABA384E754 /* SleepEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = F60440AEF30FE8D8C56528E5 /* SleepEngine.swift */; };
+		0A1B2C3D4E5F60718293A4C1 /* WearLocation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A1B2C3D4E5F60718293A4C2 /* WearLocation.swift */; };
 		E7ADE9918790CEC57B7CC4C7 /* PulseBandSetupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E89590161A23196999BF099A /* PulseBandSetupTests.swift */; };
 		EA732758B4B475A17FC234C6 /* CalibrationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4E8B3D837850C234A7448D2 /* CalibrationView.swift */; };
 		ED0314D619BDF00E8561B37E /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = E54B83D20F23008356617CCE /* Components.swift */; };
@@ -155,6 +156,7 @@
 		ECEDB6443BADFA454B7EE490 /* Zones.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Zones.swift; sourceTree = "<group>"; };
 		F4069EAB4F4A4DEB662135DD /* HealthEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthEngine.swift; sourceTree = "<group>"; };
 		F60440AEF30FE8D8C56528E5 /* SleepEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SleepEngine.swift; sourceTree = "<group>"; };
+		0A1B2C3D4E5F60718293A4C2 /* WearLocation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WearLocation.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -231,6 +233,7 @@
 				7A15AE23ED8165B54C1CD64E /* HRTimeline.swift */,
 				714EBF69EC340EF6D0E1463C /* RecoveryEngine.swift */,
 				F60440AEF30FE8D8C56528E5 /* SleepEngine.swift */,
+				0A1B2C3D4E5F60718293A4C2 /* WearLocation.swift */,
 				4C7287FC6B6F0BD5252F9769 /* SyncPolicy.swift */,
 				3E74B3FF950F3946FED6D41C /* Units.swift */,
 				D365B5FB80591A2B3B54FB84 /* UserProfile.swift */,
@@ -460,6 +463,7 @@
 				9E8B490F9A1012735DAEBCDE /* RecoveryEngine.swift in Sources */,
 				751D09B3A0B2688DA1C6BD86 /* RootView.swift in Sources */,
 				E2CF14277A94F2ABA384E754 /* SleepEngine.swift in Sources */,
+				0A1B2C3D4E5F60718293A4C1 /* WearLocation.swift in Sources */,
 				3134E920DF1F8F7779BD4608 /* SleepView.swift in Sources */,
 				2AEF4FBE77DA943B2515AAF0 /* SleepWork.swift in Sources */,
 				AF486C5509732D7D1BA92784 /* StepService.swift in Sources */,

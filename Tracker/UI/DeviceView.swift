@@ -182,7 +182,7 @@ struct DeviceSections: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Band settings").font(Typo.body(14, weight: .semibold)).foregroundStyle(Palette.text)
-                    Text("Calibration and pairing").font(Typo.body(12)).foregroundStyle(Palette.muted)
+                    Text("Wear location, calibration, pairing").font(Typo.body(12)).foregroundStyle(Palette.muted)
                 }
                 Spacer()
                 Image(systemName: "chevron.right").font(.system(size: 13, weight: .bold)).foregroundStyle(Palette.muted)
@@ -428,6 +428,7 @@ struct AdvancedSections: View {
 
     var body: some View {
         VStack(spacing: 16) {
+                WearLocationCard()
                 if band.hasSavedBand {
                     Card {
                         Button("Replace band") { router.showingBandSetup = true }
@@ -440,6 +441,15 @@ struct AdvancedSections: View {
                         .buttonStyle(CardPressStyle()).padding(.horizontal, 16)
                 }
                 if developerMode {
+                Card {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Posture data").sectionLabel(size: 12, tracking: 1.8)
+                        ShareLink(item: PostureExport(), preview: SharePreview("Pulse minutes.csv")) {
+                            Label("Export last 36 hours", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(PillButtonStyle(kind: .secondary, height: 48))
+                    }
+                }
                 Card {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Band time").sectionLabel(size: 12, tracking: 1.8)
@@ -577,5 +587,58 @@ struct AboutRow: View {
                 .font(Typo.body(11)).foregroundStyle(Palette.muted).multilineTextAlignment(.center)
         }
         .padding(.top, 8)
+    }
+}
+
+// MARK: - Wear location
+
+/// Wrist or bicep, and since when. Movement and posture are read with the location worn at the time.
+struct WearLocationCard: View {
+    @State private var history = WearHistory.load()
+    @State private var since = Date()
+
+    private var location: Binding<WearLocation> {
+        Binding(get: { history.current }, set: { apply($0, since: Date()) })
+    }
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Worn on").sectionLabel(size: 12, tracking: 1.8)
+                Picker("Worn on", selection: location) {
+                    ForEach(WearLocation.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                if let changed = history.lastChange {
+                    DatePicker("Since", selection: Binding(get: { changed }, set: { apply(history.current, since: $0) }),
+                               in: Date().addingTimeInterval(-7 * 86400)...Date())
+                        .font(Typo.body(14)).foregroundStyle(Palette.secondary)
+                }
+                if history.current == .bicep {
+                    Text("Sleep uses arm posture. Take a short walk so Pulse learns how the band sits.")
+                        .font(Typo.body(12)).foregroundStyle(Palette.muted)
+                }
+            }
+        }
+    }
+
+    private func apply(_ location: WearLocation, since date: Date) {
+        var next = history
+        next.set(location, since: date)
+        guard next != history else { return }
+        next.save()
+        history = next
+        since = date
+        AppModel.shared.health.wearLocationChanged()
+    }
+}
+
+/// The CSV is built only when the share sheet asks for it.
+struct PostureExport: Transferable {
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .commaSeparatedText) { _ in
+            Data(await MainActor.run { AppModel.shared.health.postureCSV() }.utf8)
+        }
+        .suggestedFileName("Pulse minutes.csv")
     }
 }

@@ -408,6 +408,30 @@ import Combine
     private var sleepPending = false
 
     /// Finds and scores nights and naps on a background queue, then publishes the results here.
+    /// Wear location changed: rescore sleep and detections with the new movement scale and posture.
+    func wearLocationChanged() {
+        recomputeSleep()
+        recomputeToday(force: true)
+        runDetection(window: 72 * 3600)
+    }
+
+    /// Minute-by-minute heart rate, wrist-equivalent motion and upper-arm angle as CSV, for tuning (developer mode).
+    func postureCSV(hours: Double = 36) -> String {
+        let to = Date(), from = to.addingTimeInterval(-hours * 3600)
+        let series = minuteSeries(from: from, to: to)
+        let first = firstMinute(from)
+        var lines = ["time,bpm,motion,arm_angle,upper_arm"]
+        let formatter = ISO8601DateFormatter()
+        for (offset, minute) in series.enumerated() {
+            guard let minute else { continue }
+            let date = Date(timeIntervalSince1970: Double(first + Int64(offset)) * 60)
+            lines.append([formatter.string(from: date), String(format: "%.1f", minute.average),
+                          minute.motion.map { String(format: "%.1f", $0) } ?? "", minute.armAngle.map { String(format: "%.0f", $0) } ?? "",
+                          minute.onUpperArm == true ? "1" : "0"].joined(separator: ","))
+        }
+        return lines.joined(separator: "\n")
+    }
+
     func recomputeSleep() {
         guard let band, let storage else { return }
         if sleepRunning { sleepPending = true; return }
@@ -417,7 +441,8 @@ import Combine
             zones: profile.map { personalization.zones($0) },
             readings: (band.workouts + (band.activeWorkout.map { [$0] } ?? [])).flatMap(\.readings),
             corrections: personalization.feedback.sleepCorrections,
-            napDecisions: personalization.feedback.napDecisions ?? [:])
+            napDecisions: personalization.feedback.napDecisions ?? [:],
+            rescoreFrom: WearHistory.load().lastChange.flatMap { Date().timeIntervalSince($0) <= 7 * 86400 ? $0 : nil })
         sleepWorker.async {
             let result = Result { try SleepWork.run(input) }
             Task { @MainActor [weak self] in

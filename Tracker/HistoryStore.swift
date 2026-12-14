@@ -159,8 +159,9 @@ final class HistoryStore: @unchecked Sendable {
         try execute("BEGIN IMMEDIATE")
         do { try storeRecords(records); try execute("COMMIT") } catch { try? execute("ROLLBACK"); throw error }
     }
-    /// Decoded minutes in `[from, to)`, keyed by minute number.
-    func historyMinutes(from: Date, to: Date) throws -> [Int64: HistoryMinute] {
+    /// Decoded minutes in `[from, to)`, keyed by minute number. Movement is rescaled to wrist-equivalent values
+    /// for minutes worn on the upper arm, and each minute carries its mean gravity direction for posture.
+    func historyMinutes(from: Date, to: Date, wear: WearHistory = .load()) throws -> [Int64: HistoryMinute] {
         let statement = try prepare("SELECT minute,bpm_avg,bpm_min,bpm_max,count,motion,rr_pairs,rr_sumsq,red_ir,skin_raw FROM history_minutes WHERE minute>=? AND minute<?")
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, Int64(floor(from.timeIntervalSince1970 / 60))); sqlite3_bind_int64(statement, 2, Int64(ceil(to.timeIntervalSince1970 / 60)))
@@ -171,6 +172,20 @@ final class HistoryStore: @unchecked Sendable {
             result[minute] = HistoryMinute(minute: minute, bpmAverage: sqlite3_column_double(statement, 1), bpmMinimum: Int(sqlite3_column_int(statement, 2)), bpmMaximum: Int(sqlite3_column_int(statement, 3)),
                                            count: Int(sqlite3_column_int(statement, 4)), motion: optional(5), rrPairs: Int(sqlite3_column_int(statement, 6)), rrSumSquares: sqlite3_column_double(statement, 7),
                                            redIR: optional(8), skinRaw: optional(9))
+        }
+        // Mean gravity per minute straight from the per-second records (no schema change needed).
+        let gravity = try prepare("SELECT time/60,AVG(gx),AVG(gy),AVG(gz) FROM records WHERE time>=? AND time<? AND gx IS NOT NULL GROUP BY time/60")
+        defer { sqlite3_finalize(gravity) }
+        sqlite3_bind_int64(gravity, 1, Int64(floor(from.timeIntervalSince1970 / 60)) * 60); sqlite3_bind_int64(gravity, 2, Int64(ceil(to.timeIntervalSince1970 / 60)) * 60)
+        while sqlite3_step(gravity) == SQLITE_ROW {
+            let minute = sqlite3_column_int64(gravity, 0)
+            result[minute]?.gravity = (1...3).map { sqlite3_column_double(gravity, Int32($0)) }
+        }
+        if wear.includesUpperArm(from: from, to: to) {
+            for (minute, value) in result where value.motion != nil {
+                let scale = wear.location(at: Date(timeIntervalSince1970: Double(minute) * 60)).motionToWrist
+                result[minute]?.motion = value.motion! * scale
+            }
         }
         return result
     }

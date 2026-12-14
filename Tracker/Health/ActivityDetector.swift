@@ -48,7 +48,9 @@ enum ActivityDetector {
         /// A raised heart rate with a perfectly still wrist is stress, heat or caffeine unless it is very high.
         func cardio(_ index: Int) -> Bool {
             guard let minute = series[index], minute.average >= threshold else { return false }
-            if let motion = minute.motion, motion < HealthConstants.detectionStillMotion, minute.average < stillOverride { return false }
+            // On the upper arm a steady effort (cycling, rowing, stepper) can leave the arm still, so the override is lower there.
+            let override = minute.onUpperArm == true ? HealthConstants.detectionStillOverrideUpperArm * Double(maxHR) : stillOverride
+            if let motion = minute.motion, motion < HealthConstants.detectionStillMotion, minute.average < override { return false }
             return true
         }
         func walking(_ index: Int) -> Bool {

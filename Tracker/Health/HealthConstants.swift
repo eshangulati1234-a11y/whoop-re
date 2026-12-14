@@ -31,6 +31,24 @@ enum HealthConstants {
     static let detectionDismissCap = 12.0
     // A raised heart rate with the wrist this still (milli-g) is not exercise, unless it reaches this share of max.
     static let detectionStillMotion = 15.0
+    /// Upper arm: still minutes still count when heart rate reaches this share of max (cycling, rowing keep the upper arm still).
+    static let detectionStillOverrideUpperArm = 0.65
+    // Upper-arm wear. Starting values: tune with the developer export after a few nights.
+    /// Upper-arm orientation change as a share of the wrist's for the same activity.
+    static let upperArmMotionScale = 0.6
+    /// Wrist-equivalent movement and minutes needed to learn the arm's down axis from walking.
+    static let postureLearnMotion = 150.0
+    static let postureLearnMinutes = 8
+    /// Mean resultant length of unit gravity vectors while walking; lower means the band moved.
+    static let postureAxisConsistency = 0.85
+    /// Upper arm at least this far from vertical counts as lying down.
+    static let lyingAngle = 55.0
+    /// Share of lying minutes in the rolling window below which the minute counts as upright (awake).
+    static let uprightShare = 0.2
+    /// Posture is used for a night only when this share of its minutes have an arm angle.
+    static let postureCoverage = 0.5
+    /// Upright minutes after the last lying minute that mark getting up.
+    static let uprightWakeMinutes = 5
     static let detectionStillOverride = 0.75
     // Brisk walking: sustained wrist movement with heart rate this far over the quiet rate; needs a longer session.
     static let detectionWalkMotion = 250.0

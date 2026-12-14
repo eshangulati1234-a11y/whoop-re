@@ -582,3 +582,56 @@ check(viaSwift.count == viaSQL.count && zip(viaSwift, viaSQL).allSatisfy { a, b 
 }, "SQL per-minute aggregation equals Swift bucketing")
 check(try! aggStore.transaction { 42 } == 42, "Transaction helper returns its value")
 print("Minute aggregation checks passed")
+
+// MARK: Upper-arm (bicep) wear
+var wear = WearHistory()
+let switchTime = Date(timeIntervalSince1970: 1_760_000_000)
+wear.set(.bicep, since: switchTime)
+check(wear.location(at: switchTime.addingTimeInterval(-1)) == .wrist && wear.location(at: switchTime.addingTimeInterval(1)) == .bicep, "Wear location follows its change time")
+check(wear.includesUpperArm(from: switchTime.addingTimeInterval(-3600), to: switchTime.addingTimeInterval(60)), "A window crossing the switch includes upper-arm minutes")
+wear.set(.wrist, since: switchTime)
+check(wear.changes.isEmpty, "Switching back at the same time removes the change")
+
+// The arm's down axis is learned from walking, whichever way round the band is strapped.
+let walkingMinutes: [(gravity: [Double], motion: Double?, bpm: Double)] = (0..<20).map { i in ([0.05 * Double(i % 3 - 1), -0.98, 0.1], 300, 105) }
+let restingMinutes: [(gravity: [Double], motion: Double?, bpm: Double)] = (0..<40).map { _ in ([0.97, 0.1, 0.1], 5, 58) }
+if let axis = Posture.learnAxis(walkingMinutes + restingMinutes) {
+    check((Posture.angle([0, -1, 0], axis: axis) ?? 99) < 10, "Hanging arm reads near 0°")
+    check(abs((Posture.angle([1, 0, 0], axis: axis) ?? 0) - 90) < 12, "Lying arm reads near 90°")
+} else { check(false, "Axis learned from walking minutes") }
+check(Posture.learnAxis(restingMinutes) == nil, "No axis without walking")
+
+// A bicep night: low heart rate on the sofa before bed and at breakfast, but the arm is upright both times.
+func bicepNight(posture: Bool) -> [MinuteHR?] {
+    (0..<840).map { i in
+        let bpm: Double, motion: Double, angle: Double
+        switch i {
+        case ..<180: (bpm, motion, angle) = (78, 40, 10)    // evening, up and about
+        case ..<240: (bpm, motion, angle) = (58, 5, 15)     // sofa: still, low heart rate, sitting up
+        case ..<660: (bpm, motion, angle) = (54, 5, 85)     // in bed
+        case ..<720: (bpm, motion, angle) = (57, 5, 10)     // breakfast: still, low heart rate, sitting up
+        default: (bpm, motion, angle) = (82, 100, 10)
+        }
+        var minute = MinuteHR(minute: 29_100_000 + Int64(i), average: bpm + Double(i % 3), minimum: Int(bpm), maximum: Int(bpm) + 2, count: 60, motion: motion)
+        if posture { minute.onUpperArm = true; minute.armAngle = angle }
+        return minute
+    }
+}
+let heartOnly = SleepEngine.detect(bicepNight(posture: false), firstMinute: 29_100_000, daytimeBaseline: 78)
+let withPosture = SleepEngine.detect(bicepNight(posture: true), firstMinute: 29_100_000, daytimeBaseline: 78)
+func offset(_ date: Date?) -> Double { (date?.timeIntervalSince1970 ?? 0) / 60 - 29_100_000 }
+check(offset(heartOnly?.start) < 220, "Without posture the sofa counts as sleep (got \(offset(heartOnly?.start)))")
+check(abs(offset(withPosture?.start) - 240) <= 6, "With posture sleep starts when you lie down (got \(offset(withPosture?.start)))")
+check(abs(offset(withPosture?.end) - 660) <= 6, "With posture sleep ends when you sit up (got \(offset(withPosture?.end)))")
+print("Bicep night: heart-rate only \(Int(offset(heartOnly?.start)))–\(Int(offset(heartOnly?.end))) min, with posture \(Int(offset(withPosture?.start)))–\(Int(offset(withPosture?.end))) min")
+
+// A ride with the band on the upper arm: the arm barely moves, heart rate is moderately high.
+func ride(upperArm: Bool) -> [MinuteHR?] {
+    let bpm = 0.68 * Double(maxHR)
+    return motionSeries([effort(5, bpm: 85, motion: 30), effort(40, bpm: bpm, motion: 8), effort(10, bpm: 85, motion: 30)]).map { minute in
+        var minute = minute; if upperArm { minute?.onUpperArm = true }; return minute
+    }
+}
+check(ActivityDetector.detect(ride(upperArm: false), firstMinute: 1_000_000, maxHR: maxHR).isEmpty, "On the wrist a still arm at this heart rate is not a workout")
+check(ActivityDetector.detect(ride(upperArm: true), firstMinute: 1_000_000, maxHR: maxHR).count == 1, "On the upper arm a still-arm ride is a workout")
+print("Upper-arm wear checks passed")

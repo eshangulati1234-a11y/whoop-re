@@ -13,6 +13,10 @@ struct MinuteHR: Codable, Equatable {
     var rrPairs: Int? = nil
     var rrSumSquares: Double? = nil
     var skinRaw: Double? = nil
+    /// Worn on the upper arm this minute (motion is already rescaled to wrist-equivalent values).
+    var onUpperArm: Bool? = nil
+    /// Upper-arm angle from hanging straight down, in degrees: ~0 sitting or standing, ~90 lying. Upper arm only.
+    var armAngle: Double? = nil
 }
 /// One minute of decoded history records.
 struct HistoryMinute: Equatable {
@@ -26,6 +30,8 @@ struct HistoryMinute: Equatable {
     var rrSumSquares: Double
     var redIR: Double?
     var skinRaw: Double?
+    /// Mean gravity direction this minute (band frame), for posture.
+    var gravity: [Double]? = nil
 }
 enum HRTimeline {
     /// Group per-second records into minutes. RR differences are taken only inside one record (successive
@@ -104,7 +110,8 @@ enum HRTimeline {
         return minuteSeries(sampleMinutes: minutes, live: live, workoutReadings: workoutReadings, details: details, from: from, to: to)
     }
     /// The same series from history already grouped per minute (`HistoryStore.sampleMinutes`).
-    static func minuteSeries(sampleMinutes: [Int64: MinuteHR], live: [MinuteHR], workoutReadings: [WorkoutReading], details: [Int64: HistoryMinute] = [:], from: Date, to: Date) -> [MinuteHR?] {
+    static func minuteSeries(sampleMinutes: [Int64: MinuteHR], live: [MinuteHR], workoutReadings: [WorkoutReading], details: [Int64: HistoryMinute] = [:], from: Date, to: Date,
+                             wear: WearHistory = .load()) -> [MinuteHR?] {
         let start = from.timeIntervalSince1970, end = to.timeIntervalSince1970
         guard start.isFinite, end.isFinite, end > start, end - start <= 366 * 86400,
               abs(start) < 1e12, abs(end) < 1e12 else { return [] }
@@ -130,7 +137,12 @@ enum HRTimeline {
             if let detail = details[minute] { value?.motion = detail.motion; value?.rrPairs = detail.rrPairs; value?.rrSumSquares = detail.rrSumSquares; value?.skinRaw = detail.skinRaw }
             result[minute] = value
         }
-        return (first..<last).map { result[$0] }
+        var series = (first..<last).map { result[$0] }
+        if wear.includesUpperArm(from: from, to: to) {
+            let gravity = details.compactMapValues(\.gravity)
+            Posture.annotate(&series, gravity: gravity, wear: wear)
+        }
+        return series
     }
     static func aggregate(_ minute: Int64, _ values: [Int]) -> MinuteHR? {
         guard !values.isEmpty else { return nil }

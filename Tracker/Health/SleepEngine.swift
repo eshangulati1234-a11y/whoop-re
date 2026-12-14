@@ -35,9 +35,21 @@ enum SleepEngine {
             let window = motions[max(0, index - half)..<min(motions.count, index + half + 1)].compactMap { $0 }
             return window.count >= 3 ? Stats.median(window) : nil
         }
-        // true = asleep-level (heart rate low and still), false = awake-level, nil = unknown.
+        // Upper-arm posture: the share of lying minutes around each minute. Only used when most minutes have an angle.
+        let lying: [Bool?] = series.map { $0?.armAngle.map { $0 >= HealthConstants.lyingAngle } }
+        let usePosture = Double(lying.compactMap { $0 }.count) >= HealthConstants.postureCoverage * Double(known.count)
+        let rollingLying: [Double?] = usePosture ? lying.indices.map { index in
+            let window = lying[max(0, index - half)..<min(lying.count, index + half + 1)].compactMap { $0 }
+            return window.count >= 3 ? Double(window.filter { $0 }.count) / Double(window.count) : nil
+        } : Array(repeating: nil, count: lying.count)
+        // true = asleep-level (heart rate low and still, and lying down when posture is known), false = awake-level, nil = unknown.
         let low: [Bool?] = rolling.indices.map { index in
-            rolling[index].map { $0 < threshold && (rollingMotion[index].map { $0 <= HealthConstants.sleepStillMotion } ?? true) }
+            rolling[index].map { level in
+                guard level < threshold, rollingMotion[index].map({ $0 <= HealthConstants.sleepStillMotion }) ?? true else { return false }
+                // Sitting or standing (upper arm hanging) is awake however low the heart rate; in between stays heart-rate led.
+                if let share = rollingLying[index], share < HealthConstants.uprightShare { return false }
+                return true
+            }
         }
         let hold = holdMinutes
 
@@ -74,7 +86,7 @@ enum SleepEngine {
                 merged[merged.count - 1] = last.lowerBound..<period.upperBound
             } else { merged.append(period) }
         }
-        return merged.map { refine($0, series: series, rolling: rolling, threshold: threshold) }
+        return merged.map { refine($0, series: series, rolling: rolling, threshold: threshold, lying: usePosture ? lying : nil) }
             .filter { $0.count >= minimumMinutes }
             .compactMap { build($0, series: series, values: values, firstMinute: firstMinute) }
     }
@@ -85,8 +97,39 @@ enum SleepEngine {
     /// morning. The wrist settles at sleep onset and starts moving again at wake, so movement places both
     /// edges more precisely (the actigraphy rule: sleep starts with the first sustained still run and ends
     /// after the last one). Without enough movement data the heart-rate edges are kept as they are.
-    static func refine(_ period: Range<Int>, series: [MinuteHR?], rolling: [Double?], threshold: Double) -> Range<Int> {
+    static func refine(_ period: Range<Int>, series: [MinuteHR?], rolling: [Double?], threshold: Double, lying: [Bool?]? = nil) -> Range<Int> {
         guard period.count >= 2 * HealthConstants.sleepStillRunMinutes else { return period }
+        let moved = refineWithMotion(period, series: series, rolling: rolling, threshold: threshold, lying: lying)
+        guard let lying else { return moved }
+        return refineWithPosture(moved, lying: lying) ?? moved
+    }
+
+    /// Upper-arm posture: sleep cannot start before you lie down, and getting up ends it.
+    /// Returns `nil` when posture would leave nothing of the period.
+    static func refineWithPosture(_ period: Range<Int>, lying: [Bool?]) -> Range<Int>? {
+        var start = period.lowerBound, end = period.upperBound
+        let run = HealthConstants.uprightWakeMinutes
+        // Onset: the first minute that begins a sustained lying run (most known minutes of the next few lying).
+        func lyingRun(at index: Int) -> Bool {
+            let window = lying[index..<min(end, index + run)].compactMap { $0 }
+            return window.count >= 3 && Double(window.filter { $0 }.count) >= 0.8 * Double(window.count)
+        }
+        if lying[start] != true || !lyingRun(at: start) {
+            var candidate = start
+            while candidate < end - run, !(lying[candidate] == true && lyingRun(at: candidate)) { candidate += 1 }
+            if candidate < end - run { start = candidate }
+        }
+        // Wake: if the arm was upright for a while after the last lying minute, you were up from then.
+        if let lastLying = (start..<end).last(where: { lying[$0] == true }), lastLying + 1 < end {
+            let tail = lastLying + 1..<end
+            let upright = tail.filter { lying[$0] == false }.count
+            // Upright for a while, or the whole (short) tail after lying down was upright.
+            if upright >= run || (upright >= 2 && upright == tail.filter { lying[$0] != nil }.count) { end = lastLying + 1 }
+        }
+        return start < end ? start..<end : nil
+    }
+
+    private static func refineWithMotion(_ period: Range<Int>, series: [MinuteHR?], rolling: [Double?], threshold: Double, lying: [Bool?]?) -> Range<Int> {
         let motions = series[period].map { $0?.motion }
         let measured = motions.compactMap { $0 }
         guard Double(measured.count) >= HealthConstants.sleepRefineMotionCoverage * Double(period.count),
@@ -103,7 +146,7 @@ enum SleepEngine {
         while start > lookback {
             let index = start - 1
             guard let minute = series[index], let motion = minute.motion, motion <= stillCut,
-                  let level = rolling[index], level < falling else { break }
+                  let level = rolling[index], level < falling, lying?[index] != false else { break }
             start = index
         }
         // 2. Settling in (reading, phone, turning over): sleep starts at the first sustained still run.
