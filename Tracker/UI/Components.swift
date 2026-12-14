@@ -7,7 +7,7 @@ struct Card<Content: View>: View {
     var padding: CGFloat = 16
     var radius: CGFloat = 24
     var fill: Color = Palette.card
-    var stroke: Color? = nil
+    var stroke: Color? = Palette.hairline
     /// Stretch to the height offered by the parent (equal-height tiles side by side).
     var stretch = false
     @ViewBuilder var content: Content
@@ -72,7 +72,7 @@ struct RingView<Center: View>: View {
     var progress: Double?
     var color: Color
     var size: CGFloat
-    var lineWidth: CGFloat = 8
+    var lineWidth: CGFloat = 10
     /// Dashed grey track and no fill: the score exists but is not available yet.
     var calibrating = false
     @ViewBuilder var center: Center
@@ -87,9 +87,18 @@ struct RingView<Center: View>: View {
                 Circle().stroke(Palette.track, lineWidth: lineWidth).padding(lineWidth / 2)
             }
             if let progress, !calibrating {
+                let end = appeared || reduceMotion ? max(0.002, min(1, progress)) : 0.002
+                let sweep = AngularGradient(colors: [color, Palette.sweepEnd(for: color)], center: .center,
+                                            startAngle: .degrees(0), endAngle: .degrees(360 * max(0.05, end)))
+                // Glow: a wide, faint stroke under the ring. Cheaper than a blur, which re-renders offscreen every frame.
                 Circle()
-                    .trim(from: 0, to: appeared || reduceMotion ? max(0.002, min(1, progress)) : 0.002)
-                    .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                    .trim(from: 0, to: end)
+                    .stroke(color.opacity(0.12), style: StrokeStyle(lineWidth: lineWidth * 1.8, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .padding(lineWidth / 2)
+                Circle()
+                    .trim(from: 0, to: end)
+                    .stroke(sweep, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                     .padding(lineWidth / 2)
             }
@@ -448,7 +457,7 @@ struct SettingLinkLabel: View {
                 if let subtitle { Text(subtitle).font(Typo.body(12)).foregroundStyle(Palette.muted) }
             }
             Spacer(minLength: 0)
-            if let value { Text(value).font(Typo.number(20)).foregroundStyle(Palette.text) }
+            if let value { Text(value).font(Typo.body(15, weight: .semibold)).foregroundStyle(Palette.secondary) }
             Image(systemName: "chevron.right").font(.system(size: 13, weight: .bold)).foregroundStyle(Palette.muted)
         }
         .frame(minHeight: 60)

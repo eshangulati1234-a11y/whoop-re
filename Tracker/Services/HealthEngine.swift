@@ -21,6 +21,7 @@ import Combine
     private var bucket: (minute: Int64, values: [Int], rr: [Double])?
     private var lastToday = Date.distantPast
     private var lastActive = Date.distantPast
+    private var lastLiveDetection = Date.distantPast
     private var sleepSession: (day: Int, session: SleepSession)?
     private var recovery: RecoveryState?
     private var metricsCache: [UUID: (WorkoutMetrics, active: Double?)] = [:]
@@ -120,7 +121,8 @@ import Combine
         bucket = current
         let now = Date()
         if band?.activeWorkout != nil, now.timeIntervalSince(lastActive) >= 5 { publishActive(force: false) }
-        if now.timeIntervalSince(lastToday) >= HealthConstants.liveRecomputeSeconds { recomputeToday(); runDetection(window: 6 * 3600) }
+        if now.timeIntervalSince(lastToday) >= HealthConstants.liveRecomputeSeconds { recomputeToday() }
+        if now.timeIntervalSince(lastLiveDetection) >= 120 { lastLiveDetection = now; runDetection(window: 3 * 3600) }
     }
 
     private func flush(_ minute: (minute: Int64, values: [Int], rr: [Double])) {
@@ -165,12 +167,15 @@ import Combine
 
     private func minuteSeries(from: Date, to: Date, extra: [WorkoutReading] = []) -> [MinuteHR?] {
         guard let band, to > from else { return [] }
-        let history = (try? storage?.samples(from: from, to: to)) ?? []
+        let history = (try? storage?.sampleMinutes(from: from, to: to)) ?? [:]
         let live = (try? storage?.liveMinutes(from: from, to: to)) ?? []
         var readings = extra
-        for workout in band.workouts + (band.activeWorkout.map { [$0] } ?? []) { readings += workout.readings }
+        // Only workouts that overlap the window: copying every workout's readings on each call grew with history.
+        for workout in band.workouts + (band.activeWorkout.map { [$0] } ?? []) where workout.start < to && (workout.end ?? .distantFuture) > from {
+            readings += workout.readings
+        }
         let details = (try? storage?.historyMinutes(from: from, to: to)) ?? [:]
-        return HRTimeline.minuteSeries(history: history, live: live, workoutReadings: readings, details: details, from: from, to: to)
+        return HRTimeline.minuteSeries(sampleMinutes: history, live: live, workoutReadings: readings, details: details, from: from, to: to)
     }
 
     private func firstMinute(_ date: Date) -> Int64 { Int64(floor(date.timeIntervalSince1970 / 60)) }
@@ -289,17 +294,39 @@ import Combine
             case nil: break
             }
         }
-        display.day = day
+        if display.day != day { display.day = day }
+        publishDayTrace(now: now, force: force)
         publishCalibration()
-        display.lastSleep = sleepSession.flatMap { $0.day >= today - 1 ? Self.display($0.session) : nil }
-        display.lastSleep?.skinState = lastSkinState
+        var lastSleep = sleepSession.flatMap { $0.day >= today - 1 ? Self.display($0.session) : nil }
+        lastSleep?.skinState = lastSkinState
+        if display.lastSleep != lastSleep { display.lastSleep = lastSleep }
 
         var all: [UUID: DisplayWorkoutMetrics] = [:]
         for workout in band.workouts.suffix(60) {
             let result = cachedMetrics(workout).0
             all[workout.id] = DisplayWorkoutMetrics(calories: result.calories, strain: result.strain)
         }
-        display.workoutMetrics = all
+        if display.workoutMetrics != all { display.workoutMetrics = all }
+    }
+
+    private var lastTrace = Date.distantPast
+    /// 24 hours of heart rate in 5-minute bins for the Orbit dial. At most every two minutes unless forced.
+    private func publishDayTrace(now: Date, force: Bool) {
+        guard let display, force || now.timeIntervalSince(lastTrace) >= 120 else { return }
+        lastTrace = now
+        let from = now.addingTimeInterval(-86400)
+        let series = minuteSeries(from: from, to: now)
+        var bins: [HRPoint] = []
+        var index = 0
+        while index < series.count {
+            let slice = series[index..<min(series.count, index + 5)].compactMap { $0 }
+            if !slice.isEmpty {
+                let average = slice.reduce(0.0) { $0 + $1.average } / Double(slice.count)
+                bins.append(HRPoint(date: Date(timeIntervalSince1970: Double(slice[0].minute) * 60), bpm: Int(average.rounded())))
+            }
+            index += 5
+        }
+        if display.dayTrace != bins { display.dayTrace = bins }
     }
 
     /// Days in `[from, to)` with any recorded heart rate or workout.
@@ -381,6 +408,30 @@ import Combine
     private var sleepPending = false
 
     /// Finds and scores nights and naps on a background queue, then publishes the results here.
+    /// Wear location changed: rescore sleep and detections with the new movement scale and posture.
+    func wearLocationChanged() {
+        recomputeSleep()
+        recomputeToday(force: true)
+        runDetection(window: 72 * 3600)
+    }
+
+    /// Minute-by-minute heart rate, wrist-equivalent motion and upper-arm angle as CSV, for tuning (developer mode).
+    func postureCSV(hours: Double = 36) -> String {
+        let to = Date(), from = to.addingTimeInterval(-hours * 3600)
+        let series = minuteSeries(from: from, to: to)
+        let first = firstMinute(from)
+        var lines = ["time,bpm,motion,arm_angle,upper_arm"]
+        let formatter = ISO8601DateFormatter()
+        for (offset, minute) in series.enumerated() {
+            guard let minute else { continue }
+            let date = Date(timeIntervalSince1970: Double(first + Int64(offset)) * 60)
+            lines.append([formatter.string(from: date), String(format: "%.1f", minute.average),
+                          minute.motion.map { String(format: "%.1f", $0) } ?? "", minute.armAngle.map { String(format: "%.0f", $0) } ?? "",
+                          minute.onUpperArm == true ? "1" : "0"].joined(separator: ","))
+        }
+        return lines.joined(separator: "\n")
+    }
+
     func recomputeSleep() {
         guard let band, let storage else { return }
         if sleepRunning { sleepPending = true; return }
@@ -390,7 +441,8 @@ import Combine
             zones: profile.map { personalization.zones($0) },
             readings: (band.workouts + (band.activeWorkout.map { [$0] } ?? [])).flatMap(\.readings),
             corrections: personalization.feedback.sleepCorrections,
-            napDecisions: personalization.feedback.napDecisions ?? [:])
+            napDecisions: personalization.feedback.napDecisions ?? [:],
+            rescoreFrom: WearHistory.load().lastChange.flatMap { Date().timeIntervalSince($0) <= 7 * 86400 ? $0 : nil })
         sleepWorker.async {
             let result = Result { try SleepWork.run(input) }
             Task { @MainActor [weak self] in
@@ -480,9 +532,9 @@ import Combine
             if case .missed(let reason) = last.verdict { state.lastNight = "Last night didn't count: " + reason.rawValue.prefix(1).lowercased() + reason.rawValue.dropFirst() }
             else { state.lastNight = "Last night counted" }
         }
-        display.calibration = state
+        if display.calibration != state { display.calibration = state }
         let naps = (confirmedNapsAndPending(day: today))
-        display.naps = naps
+        if display.naps != naps { display.naps = naps }
         display.decideNap = { [weak self] id, keep in self?.decideNap(id: id, keep: keep) }
     }
 
@@ -507,7 +559,11 @@ import Combine
         let from = now.addingTimeInterval(-window)
         let series = minuteSeries(from: from, to: now)
         let maxHR = ZoneConfig.maxHR
-        let candidates = ActivityDetector.detect(series, firstMinute: firstMinute(from), maxHR: maxHR)
+        // Personal bar: measured resting rate, quiet-awake rate, and a nudge up for each recent "not a workout".
+        let recentDismissals = personalization.feedback.dismissedActivity.filter { now.timeIntervalSince($0.end) < 30 * 86400 }.count
+        let sensitivity = min(HealthConstants.detectionDismissCap, Double(recentDismissals) * HealthConstants.detectionDismissStep)
+        let resting = profile.map { personalization.zones($0).resting } ?? nil
+        let candidates = ActivityDetector.detect(series, firstMinute: firstMinute(from), maxHR: maxHR, restingHR: resting, quietHR: awakeHR, sensitivity: sensitivity)
         let existing = (try? storage.detections(since: from.addingTimeInterval(-6 * 3600))) ?? []
         var windows = band.workouts.filter { ($0.end ?? now) >= from }.map { (start: $0.start, end: $0.end ?? now) }
         if let active = band.activeWorkout { windows.append((active.start, now)) }
@@ -529,7 +585,7 @@ import Combine
         guard detectionEnabled else { display.detections = []; return }
         let pending = ((try? storage.detections(since: now.addingTimeInterval(-72 * 3600))) ?? []).filter { $0.status == .pending }
         let maxHR = ZoneConfig.maxHR
-        display.detections = pending.compactMap { detection in
+        let detections: [DisplayDetection] = pending.compactMap { detection in
             let series = minuteSeries(from: detection.start, to: detection.end)
             let trace = series.compactMap { $0 }.map { HRPoint(date: Date(timeIntervalSince1970: Double($0.minute) * 60), bpm: Int($0.average.rounded())) }
             guard !trace.isEmpty else { return nil }
@@ -538,6 +594,7 @@ import Combine
                                     avgHR: found.0.avgHR ?? 0, maxHR: found.0.maxHR ?? 0, calories: found.0.calories, strain: found.0.strain,
                                     trace: trace, zones: HRMath.timeInZones(trace, maxHR: maxHR))
         }
+        if display.detections != detections { display.detections = detections }
     }
 
     func confirm(detectionID: String, type: String?) {

@@ -45,7 +45,8 @@ struct PersonalMetricResult: Codable {
                 let storage = try HistoryStore(url: url)
                 let today = calendar.startOfDay(for: now)
                 let first = calendar.date(byAdding: .day,value: -28,to: today)!
-                let history = try storage.samples(from: first,to: today)
+                // Per-minute aggregates from SQLite: 28 days of per-second rows was ~2.4 M objects per refresh.
+                let history = try storage.sampleMinutes(from: first,to: today)
                 let live = try storage.liveMinutes(from: first,to: today)
                 let details = try storage.historyMinutes(from: first,to: today)
                 let dayNumber = Int(((today.timeIntervalSince1970 + Double(calendar.timeZone.secondsFromGMT(for: today))) / 86400).rounded())
@@ -54,12 +55,12 @@ struct PersonalMetricResult: Codable {
                 for offset in -28..<0 {
                     let start = calendar.date(byAdding: .day,value: offset,to: today)!
                     let end = calendar.date(byAdding: .day,value: 1,to: start)!
-                    let series = HRTimeline.minuteSeries(history: history, live: live, workoutReadings: [], details: details, from: start,to: end)
+                    let series = HRTimeline.minuteSeries(sampleMinutes: history, live: live, workoutReadings: [], details: details, from: start,to: end)
                     var rest: Double?; var rr = 0
                     if let sleep = sleeps.last(where: { $0.end >= start && $0.end < end }) {
                         let key = String(sleep.start.timeIntervalSince1970)
                         let interval = feedback.sleepCorrections[key] ?? DateInterval(start: sleep.start,end: sleep.end)
-                        let night = HRTimeline.minuteSeries(history: history,live: live,workoutReadings: [],details: details,from: interval.start,to: interval.end).map { minute -> MinuteHR? in
+                        let night = HRTimeline.minuteSeries(sampleMinutes: history,live: live,workoutReadings: [],details: details,from: interval.start,to: interval.end).map { minute -> MinuteHR? in
                             guard let minute else { return nil }
                             let time = Date(timeIntervalSince1970: Double(minute.minute) * 60)
                             return workouts.contains(where: { $0.start <= time && ($0.end ?? now) > time }) ? nil : minute
@@ -74,6 +75,8 @@ struct PersonalMetricResult: Codable {
                 }
                 let updated = CalibrationEngine.update(previous, days: days, now: now)
                 if let currentProfile {
+                    // One transaction: 28 days × 3 writes were each their own disk sync.
+                    try storage.transaction {
                     for day in days {
                         let key = "day:\(day.start.timeIntervalSince1970)"
                         let frozen = try storage.document(key + ":baseline",as: BaselineSnapshot.self) ?? updated
@@ -85,6 +88,7 @@ struct PersonalMetricResult: Codable {
                         let energy = AdaptiveCalories.estimate(day.series,from: day.start,to: day.end,profile: profile,zones: zones,weights: feedback.weights,workouts: workouts,excluded: exclusions,calendar: calendar)
                         let result = PersonalMetricResult(strain: CalibrationEngine.score(day.series,zones: zones),calories: energy.resting + energy.active,provenance: MetricProvenance(version: frozen.version,profile: profile,zones: zones,coverage: CalibrationEngine.coverage(day.series),baseline: frozen))
                         try storage.saveRevision(result,key: key)
+                    }
                     }
                 }
                 return (days, updated)

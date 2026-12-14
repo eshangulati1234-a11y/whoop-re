@@ -195,9 +195,10 @@ let now = Date(timeIntervalSince1970: 1_750_100_000)
 check(SyncPolicy.shouldSync(.foreground, now: now, lastSuccess: now.addingTimeInterval(-30), lastAttempt: nil, isSyncing: false, lowPower: false) == false, "Fresh cache skips foreground sync")
 check(SyncPolicy.shouldSync(.foreground, now: now, lastSuccess: now.addingTimeInterval(-1000), lastAttempt: nil, isSyncing: false, lowPower: false), "Stale cache syncs on foreground")
 check(SyncPolicy.shouldSync(.foreground, now: now, lastSuccess: nil, lastAttempt: now.addingTimeInterval(-5), isSyncing: false, lowPower: false) == false, "Coalesced triggers")
-check(SyncPolicy.shouldSync(.reconnect, now: now, lastSuccess: now.addingTimeInterval(-600), lastAttempt: nil, isSyncing: false, lowPower: false) == false, "Reconnect waits 30 minutes")
+check(SyncPolicy.shouldSync(.reconnect, now: now, lastSuccess: now.addingTimeInterval(-300), lastAttempt: nil, isSyncing: false, lowPower: false) == false, "Reconnect waits 10 minutes")
+check(SyncPolicy.shouldSync(.reconnect, now: now, lastSuccess: now.addingTimeInterval(-700), lastAttempt: nil, isSyncing: false, lowPower: false), "Reconnect syncs after 10 minutes")
 check(SyncPolicy.shouldSync(.background, now: now, lastSuccess: now.addingTimeInterval(-3600), lastAttempt: nil, isSyncing: false, lowPower: true) == false, "Low power defers background sync")
-check(SyncPolicy.shouldSync(.background, now: now, lastSuccess: now.addingTimeInterval(-3600), lastAttempt: nil, isSyncing: false, lowPower: false), "Background sync after 30 minutes")
+check(SyncPolicy.shouldSync(.background, now: now, lastSuccess: now.addingTimeInterval(-3600), lastAttempt: nil, isSyncing: false, lowPower: false), "Background sync after 10 minutes")
 check(SyncPolicy.shouldSync(.manual, now: now, lastSuccess: now, lastAttempt: now, isSyncing: false, lowPower: true), "Manual always allowed")
 check(SyncPolicy.shouldSync(.manual, now: now, lastSuccess: nil, lastAttempt: nil, isSyncing: true, lowPower: false) == false, "Never overlap transfers")
 // Reject stale, unsolicited and truncated command responses, including sequence wrap.
@@ -511,3 +512,126 @@ func everyday(_ motion: Double) -> AdaptiveEnergy {
 check(everyday(300).active > 0 && everyday(300).unconfirmed.isEmpty, "Walking at a modest heart rate counts as everyday movement")
 check(everyday(20).active == 0, "Raised heart rate while sitting still stays at rest")
 print("Energy model checks passed")
+
+// MARK: Sleep edge refinement and motion-aware workout detection
+// Heart rate lags sleep: the wrist is still from minute 240 but heart rate only drops at 260.
+let laggy = syntheticDay(hours: 14, bpmAt: { $0 < 240 ? 78 : $0 < 260 ? 70 : $0 < 720 ? 54 : 78 },
+                         motionAt: { $0 < 230 ? 120 : $0 < 720 ? 5 : 150 })
+if let found = SleepEngine.detect(laggy, firstMinute: 29_000_000, daytimeBaseline: 78) {
+    let onset = found.start.timeIntervalSince1970 / 60 - Double(29_000_000)
+    check(onset >= 230 && onset <= 250, "Onset follows the still wrist, not the lagging heart rate (got \(onset))")
+} else { check(false, "Laggy night is found") }
+// Lazy morning: heart rate stays low until 760 but the wrist is busy (phone in bed) from 700.
+let lazy = syntheticDay(hours: 14, bpmAt: { $0 < 240 ? 78 : $0 < 760 ? 54 : 78 },
+                        motionAt: { $0 >= 700 && $0 < 760 ? ($0 % 3 == 0 ? 5 : 35) : 5 })
+if let found = SleepEngine.detect(lazy, firstMinute: 29_000_000, daytimeBaseline: 78) {
+    let wake = found.end.timeIntervalSince1970 / 60 - Double(29_000_000)
+    check(abs(wake - 700) <= 10, "Wake is placed where the wrist started moving (got \(wake))")
+} else { check(false, "Lazy-morning night is found") }
+// A single noisy minute no longer pushes onset back by a whole hold window.
+var blip = syntheticDay(hours: 14, bpmAt: { $0 < 240 ? 78 : $0 < 720 ? 54 : 78 })
+blip[245] = MinuteHR(minute: 29_000_245, average: 80, minimum: 80, maximum: 80, count: 60, motion: 5)
+blip[246] = MinuteHR(minute: 29_000_246, average: 80, minimum: 80, maximum: 80, count: 60, motion: 5)
+if let found = SleepEngine.detect(blip, firstMinute: 29_000_000, daytimeBaseline: 78) {
+    check(abs(found.start.timeIntervalSince1970 / 60 - Double(29_000_240)) <= 8, "Brief blip does not delay onset")
+} else { check(false, "Blip night is found") }
+
+func effort(_ minutes: Int, bpm: Double, motion: Double?, wobble: Double = 0) -> [(Double, Double?)] {
+    (0..<minutes).map { (bpm + ($0 % 2 == 0 ? wobble : -wobble), motion) }
+}
+func motionSeries(_ parts: [[(Double, Double?)]], first: Int64 = 1_000_000) -> [MinuteHR?] {
+    parts.flatMap { $0 }.enumerated().map { index, item in
+        item.0 <= 0 ? nil : MinuteHR(minute: first + Int64(index), average: item.0, minimum: Int(item.0), maximum: Int(item.0) + 3, count: 60, motion: item.1)
+    }
+}
+// Stress at a desk: heart rate over the bar but the wrist is perfectly still.
+let desk = motionSeries([effort(10, bpm: 90, motion: 8), effort(25, bpm: 125, motion: 6), effort(10, bpm: 90, motion: 8)])
+check(ActivityDetector.detect(desk, firstMinute: 1_000_000, maxHR: maxHR).isEmpty, "Raised heart rate with a still wrist is not a workout")
+// The quiet-awake rate raises the bar for someone who sits at 95 bpm.
+let warm = motionSeries([effort(10, bpm: 95, motion: 40), effort(25, bpm: 116, motion: 40), effort(10, bpm: 95, motion: 40)])
+check(!ActivityDetector.detect(warm, firstMinute: 1_000_000, maxHR: maxHR).isEmpty, "Generic bar flags a mild rise")
+check(ActivityDetector.detect(warm, firstMinute: 1_000_000, maxHR: maxHR, quietHR: 95).isEmpty, "Personal quiet rate ignores a mild rise")
+// Type from movement.
+let ride = ActivityDetector.detect(motionSeries([effort(5, bpm: 90, motion: 30), effort(40, bpm: 135, motion: 60), effort(10, bpm: 90, motion: 30)]), firstMinute: 1_000_000, maxHR: maxHR)
+check(ride.first?.guessedType == "Cycling", "Steady wrist with a raised heart rate is cycling (got \(ride.first?.guessedType ?? "none"))")
+let jog = ActivityDetector.detect(motionSeries([effort(5, bpm: 90, motion: 30), effort(30, bpm: 150, motion: 800), effort(10, bpm: 90, motion: 30)]), firstMinute: 1_000_000, maxHR: maxHR)
+check(jog.first?.guessedType == "Running", "Hard effort with a lot of movement is running")
+let walk = ActivityDetector.detect(motionSeries([effort(5, bpm: 85, motion: 30), effort(30, bpm: 102, motion: 400), effort(10, bpm: 85, motion: 30)]), firstMinute: 1_000_000, maxHR: maxHR, quietHR: 85)
+check(walk.count == 1 && walk.first?.guessedType == "Walking", "A brisk 30-minute walk is found")
+let potter = ActivityDetector.detect(motionSeries([effort(5, bpm: 85, motion: 30), effort(11, bpm: 100, motion: 400), effort(10, bpm: 85, motion: 30)]), firstMinute: 1_000_000, maxHR: maxHR, quietHR: 85)
+check(potter.isEmpty, "Eleven minutes of pottering about is not a workout")
+check(ActivityDetector.detect(motionSeries([effort(30, bpm: 102, motion: 400)]), firstMinute: 1_000_000, maxHR: maxHR, quietHR: 85, walks: false).isEmpty, "Calorie path leaves walks as everyday movement")
+// Intervals with 6-minute rests stay one session.
+let intervals = motionSeries([effort(12, bpm: 145, motion: 500), effort(6, bpm: 100, motion: 100), effort(12, bpm: 145, motion: 500), effort(10, bpm: 90, motion: 30)])
+check(ActivityDetector.detect(intervals, firstMinute: 1_000_000, maxHR: maxHR).count == 1, "Rest between intervals does not split the session")
+// Sensitivity raises the bar.
+check(ActivityDetector.threshold(maxHR: 190, sensitivity: 6) > ActivityDetector.threshold(maxHR: 190), "Dismissals raise the bar")
+print("Sleep edge refinement and motion-aware detection checks passed")
+
+// MARK: SQL minute aggregation matches Swift bucketing
+let aggURL = FileManager.default.temporaryDirectory.appendingPathComponent("agg-\(UUID().uuidString).sqlite")
+let aggStore = try HistoryStore(url: aggURL)
+let aggStart = 1_760_000_000.0
+let aggSamples = (0..<600).map { i in Sample(id: "s\(i)", date: Date(timeIntervalSince1970: aggStart + Double(i) * 1.7), bpm: i % 97 == 0 ? 0 : 60 + (i * 7) % 40) }
+try aggStore.insertSamples(aggSamples)
+let aggFrom = Date(timeIntervalSince1970: aggStart + 30), aggTo = Date(timeIntervalSince1970: aggStart + 900)
+let viaSwift = HRTimeline.minuteSeries(history: try aggStore.samples(from: aggFrom, to: aggTo), live: [], workoutReadings: [], from: aggFrom, to: aggTo)
+let viaSQL = HRTimeline.minuteSeries(sampleMinutes: try aggStore.sampleMinutes(from: aggFrom, to: aggTo), live: [], workoutReadings: [], from: aggFrom, to: aggTo)
+check(viaSwift.count == viaSQL.count && zip(viaSwift, viaSQL).allSatisfy { a, b in
+    a?.minute == b?.minute && a?.count == b?.count && a?.minimum == b?.minimum && a?.maximum == b?.maximum && abs((a?.average ?? 0) - (b?.average ?? 0)) < 1e-9
+}, "SQL per-minute aggregation equals Swift bucketing")
+check(try! aggStore.transaction { 42 } == 42, "Transaction helper returns its value")
+print("Minute aggregation checks passed")
+
+// MARK: Upper-arm (bicep) wear
+var wear = WearHistory()
+let switchTime = Date(timeIntervalSince1970: 1_760_000_000)
+wear.set(.bicep, since: switchTime)
+check(wear.location(at: switchTime.addingTimeInterval(-1)) == .wrist && wear.location(at: switchTime.addingTimeInterval(1)) == .bicep, "Wear location follows its change time")
+check(wear.includesUpperArm(from: switchTime.addingTimeInterval(-3600), to: switchTime.addingTimeInterval(60)), "A window crossing the switch includes upper-arm minutes")
+wear.set(.wrist, since: switchTime)
+check(wear.changes.isEmpty, "Switching back at the same time removes the change")
+
+// The arm's down axis is learned from walking, whichever way round the band is strapped.
+let walkingMinutes: [(gravity: [Double], motion: Double?, bpm: Double)] = (0..<20).map { i in ([0.05 * Double(i % 3 - 1), -0.98, 0.1], 300, 105) }
+let restingMinutes: [(gravity: [Double], motion: Double?, bpm: Double)] = (0..<40).map { _ in ([0.97, 0.1, 0.1], 5, 58) }
+if let axis = Posture.learnAxis(walkingMinutes + restingMinutes) {
+    check((Posture.angle([0, -1, 0], axis: axis) ?? 99) < 10, "Hanging arm reads near 0°")
+    check(abs((Posture.angle([1, 0, 0], axis: axis) ?? 0) - 90) < 12, "Lying arm reads near 90°")
+} else { check(false, "Axis learned from walking minutes") }
+check(Posture.learnAxis(restingMinutes) == nil, "No axis without walking")
+
+// A bicep night: low heart rate on the sofa before bed and at breakfast, but the arm is upright both times.
+func bicepNight(posture: Bool) -> [MinuteHR?] {
+    (0..<840).map { i in
+        let bpm: Double, motion: Double, angle: Double
+        switch i {
+        case ..<180: (bpm, motion, angle) = (78, 40, 10)    // evening, up and about
+        case ..<240: (bpm, motion, angle) = (58, 5, 15)     // sofa: still, low heart rate, sitting up
+        case ..<660: (bpm, motion, angle) = (54, 5, 85)     // in bed
+        case ..<720: (bpm, motion, angle) = (57, 5, 10)     // breakfast: still, low heart rate, sitting up
+        default: (bpm, motion, angle) = (82, 100, 10)
+        }
+        var minute = MinuteHR(minute: 29_100_000 + Int64(i), average: bpm + Double(i % 3), minimum: Int(bpm), maximum: Int(bpm) + 2, count: 60, motion: motion)
+        if posture { minute.onUpperArm = true; minute.armAngle = angle }
+        return minute
+    }
+}
+let heartOnly = SleepEngine.detect(bicepNight(posture: false), firstMinute: 29_100_000, daytimeBaseline: 78)
+let withPosture = SleepEngine.detect(bicepNight(posture: true), firstMinute: 29_100_000, daytimeBaseline: 78)
+func offset(_ date: Date?) -> Double { (date?.timeIntervalSince1970 ?? 0) / 60 - 29_100_000 }
+check(offset(heartOnly?.start) < 220, "Without posture the sofa counts as sleep (got \(offset(heartOnly?.start)))")
+check(abs(offset(withPosture?.start) - 240) <= 6, "With posture sleep starts when you lie down (got \(offset(withPosture?.start)))")
+check(abs(offset(withPosture?.end) - 660) <= 6, "With posture sleep ends when you sit up (got \(offset(withPosture?.end)))")
+print("Bicep night: heart-rate only \(Int(offset(heartOnly?.start)))–\(Int(offset(heartOnly?.end))) min, with posture \(Int(offset(withPosture?.start)))–\(Int(offset(withPosture?.end))) min")
+
+// A ride with the band on the upper arm: the arm barely moves, heart rate is moderately high.
+func ride(upperArm: Bool) -> [MinuteHR?] {
+    let bpm = 0.68 * Double(maxHR)
+    return motionSeries([effort(5, bpm: 85, motion: 30), effort(40, bpm: bpm, motion: 8), effort(10, bpm: 85, motion: 30)]).map { minute in
+        var minute = minute; if upperArm { minute?.onUpperArm = true }; return minute
+    }
+}
+check(ActivityDetector.detect(ride(upperArm: false), firstMinute: 1_000_000, maxHR: maxHR).isEmpty, "On the wrist a still arm at this heart rate is not a workout")
+check(ActivityDetector.detect(ride(upperArm: true), firstMinute: 1_000_000, maxHR: maxHR).count == 1, "On the upper arm a still-arm ride is a workout")
+print("Upper-arm wear checks passed")

@@ -13,6 +13,8 @@ import CoreBluetooth
     @Published var detections: [DisplayDetection] = []
     @Published var calibration = DisplayCalibration()
     @Published var naps: [DisplayNap] = []
+    /// The last 24 hours of heart rate in 5-minute bins, for the Orbit dial. Empty minutes are left out.
+    @Published var dayTrace: [HRPoint] = []
     var decideNap: ((String, Bool) -> Void)?
     @Published var workoutMetrics: [UUID: DisplayWorkoutMetrics] = [:]
     /// Live calories / strain for the running workout.
@@ -46,9 +48,9 @@ import CoreBluetooth
         self.band = band
         steps.onToday = { [weak self] count in self?.stepsToday = count }
         steps.start()
-        bandLink = band.$liveSamples.sink { [weak self] samples in
-            guard let latest = samples.last else { self?.current = nil; return }
-            self?.ingest(bpm: latest.bpm, at: latest.date)
+        bandLink = band.liveFeed.sink { [weak self] sample in
+            guard let sample else { self?.current = nil; return }
+            self?.ingest(bpm: sample.bpm, at: sample.date)
         }
         #if DEBUG
         if CommandLine.arguments.contains("-previewData") { PreviewData.apply(to: self, band: band) }

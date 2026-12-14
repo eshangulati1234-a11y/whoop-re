@@ -22,6 +22,43 @@ enum HealthConstants {
     static let detectionEndGapMinutes = 10
     // Shorter efforts (stairs, a dash for the bus) are not workouts.
     static let detectionMinimumMinutes = 10
+    // With a measured resting rate the bar is this share of heart-rate reserve (zone 1 floor)...
+    static let detectionReserveShare = 0.4
+    // ...and never less than the quiet-awake rate plus this margin.
+    static let detectionQuietMargin = 25.0
+    // Each dismissed detection in the last 30 days raises the bar by this much, up to the cap.
+    static let detectionDismissStep = 3.0
+    static let detectionDismissCap = 12.0
+    // A raised heart rate with the wrist this still (milli-g) is not exercise, unless it reaches this share of max.
+    static let detectionStillMotion = 15.0
+    /// Upper arm: still minutes still count when heart rate reaches this share of max (cycling, rowing keep the upper arm still).
+    static let detectionStillOverrideUpperArm = 0.65
+    // Upper-arm wear. Starting values: tune with the developer export after a few nights.
+    /// Upper-arm orientation change as a share of the wrist's for the same activity.
+    static let upperArmMotionScale = 0.6
+    /// Wrist-equivalent movement and minutes needed to learn the arm's down axis from walking.
+    static let postureLearnMotion = 150.0
+    static let postureLearnMinutes = 8
+    /// Mean resultant length of unit gravity vectors while walking; lower means the band moved.
+    static let postureAxisConsistency = 0.85
+    /// Upper arm at least this far from vertical counts as lying down.
+    static let lyingAngle = 55.0
+    /// Share of lying minutes in the rolling window below which the minute counts as upright (awake).
+    static let uprightShare = 0.2
+    /// Posture is used for a night only when this share of its minutes have an arm angle.
+    static let postureCoverage = 0.5
+    /// Upright minutes after the last lying minute that mark getting up.
+    static let uprightWakeMinutes = 5
+    static let detectionStillOverride = 0.75
+    // Brisk walking: sustained wrist movement with heart rate this far over the quiet rate; needs a longer session.
+    static let detectionWalkMotion = 250.0
+    static let detectionWalkMargin = 10.0
+    static let detectionWalkMinimumMinutes = 15
+    // Warm-up: up to this many minutes before the start, while heart rate was within this much of the bar and climbing.
+    static let detectionBacktrackMinutes = 3
+    static let detectionBacktrackBPM = 10.0
+    // Breaks this short between efforts (sets, intervals) keep one session.
+    static let detectionMergeGapMinutes = 8
     // A detection overlapping a saved workout by more than this share is suppressed.
     static let detectionOverlapShare = 0.5
     // History-found detections and sleeps older than this are stored but not notified.
@@ -41,6 +78,21 @@ enum HealthConstants {
     static let quietBaselineMinutes = 60
     // The drop (or rise) must hold this long to count as onset (or wake).
     static let sleepHoldMinutes = 20
+    // Share of a hold window allowed to disagree (a turn in bed, a single noisy minute).
+    static let sleepHoldTolerance = 0.1
+    // Edge refinement with movement (actigraphy): needs this share of the period with movement data.
+    static let sleepRefineMotionCoverage = 0.6
+    // A sustained still run: this many minutes in a row without wrist movement.
+    static let sleepStillRunMinutes = 10
+    // Onset may move this far earlier when the wrist was already still while heart rate was falling.
+    static let sleepOnsetLookbackMinutes = 30
+    static let sleepOnsetStillMotion = 25.0
+    // Settling in: onset may move this far later, to the first sustained still run.
+    static let sleepSettleSearchMinutes = 45
+    // Lazy mornings: wake may move this far earlier when the wrist kept moving after the last still run...
+    static let sleepWakeSearchMinutes = 90
+    // ...and at least this many minutes after it were moving.
+    static let sleepWakeMovingMinutes = 3
     // Awake stretches shorter than this inside a night are awakenings, not the end of sleep.
     static let sleepMergeGapMinutes = 60
     // Anything shorter is a nap and is not reported as the night's sleep.
@@ -127,9 +179,15 @@ enum HealthConstants {
     static let recoverySleepFloor = 0.05
 
     // MARK: Sync policy
-    static let foregroundSyncAge: TimeInterval = 15 * 60
-    static let backgroundSyncAge: TimeInterval = 30 * 60
+    // Opening the app (or keeping it open) refreshes anything older than this.
+    static let foregroundSyncAge: TimeInterval = 5 * 60
+    // A Bluetooth wake or refresh window in the background syncs anything older than this.
+    static let backgroundSyncAge: TimeInterval = 10 * 60
+    // Earliest next refresh window to ask iOS for (it decides the real time), and the overnight window.
+    static let backgroundRefreshInterval: TimeInterval = 15 * 60
+    static let processingInterval: TimeInterval = 60 * 60
+    static let processingSyncBudget: TimeInterval = 180
     // Repeated triggers inside this window collapse into one attempt.
     static let syncCoalesce: TimeInterval = 15
-    static let backgroundSyncBudget: TimeInterval = 20
+    static let backgroundSyncBudget: TimeInterval = 25
 }

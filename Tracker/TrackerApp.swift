@@ -1,19 +1,57 @@
 import SwiftUI
+import Combine
 import CoreBluetooth
 import Charts
 import BackgroundTasks
 
+/// Everything that must exist from the moment iOS launches the process, with or without a screen.
+///
+/// iOS relaunches the app in the background for Bluetooth state restoration, a reconnect or a refresh
+/// window. Before, the band manager lived in a SwiftUI `@StateObject` and the engines in the root view,
+/// so a background launch had no Bluetooth central (restoration failed) and nothing to score synced data
+/// (no sleep, recovery or workout notifications until the app was opened).
+@MainActor final class AppModel {
+    static let shared = AppModel()
+    let band = BandManager()
+    let store = DisplayStore()
+    let health = HealthEngine()
+    private init() {
+        store.attach(band)
+        #if DEBUG
+        if DemoData.isEnabled { DemoData.seed(band: band, store: store) }
+        #endif
+        health.attach(band: band, display: store)
+    }
+}
+
 @main struct TrackerApp: App {
-    @StateObject private var band = BandManager()
+    @StateObject private var band: BandManager
     init() {
         // Notification actions must be handled even when the app is launched by tapping one.
         _ = NotificationService.shared
+        let model = AppModel.shared
+        _band = StateObject(wrappedValue: model.band)
         BGTaskScheduler.shared.register(forTaskWithIdentifier: BandManager.refreshIdentifier, using: nil) { task in
             guard let task = task as? BGAppRefreshTask else { return }
-            Task { @MainActor in BandManager.current?.runBackgroundRefresh(task) ?? task.setTaskCompleted(success: false) }
+            Task { @MainActor in AppModel.shared.band.runBackgroundTask(task, budget: HealthConstants.backgroundSyncBudget) }
         }
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: BandManager.processingIdentifier, using: nil) { task in
+            guard let task = task as? BGProcessingTask else { return }
+            Task { @MainActor in AppModel.shared.band.runBackgroundTask(task, budget: HealthConstants.processingSyncBudget) }
+        }
+        model.band.scheduleBackgroundRefresh()
     }
     var body: some Scene { WindowGroup { RootView().environmentObject(band) } }
+}
+
+/// Counters and traces only the developer screens show. Kept apart from `BandManager`, which every
+/// screen observes: publishing a packet counter there re-rendered Home on every Bluetooth notification.
+@MainActor final class BandDiagnostics: ObservableObject {
+    @Published var packetCount = 0
+    @Published var syncRecords = 0
+    @Published var rejectedRecords = 0
+    @Published var liveDiagnostics = "No live requests yet"
+    @Published var savedDiagnostics = "Open to load"
 }
 
 enum BandSetupState: Equatable {
@@ -41,13 +79,18 @@ enum BandSetupState: Equatable {
     private var retiringPeripheral: CBPeripheral?
     private var setupConnectTask: Task<Void, Never>?
     @Published var selected: CBPeripheral?
-    @Published var liveSamples: [Sample] = []
+    /// Latest live readings (not published: the display store listens to `liveFeed` instead, so the whole
+    /// view tree is not invalidated once a second).
+    private(set) var liveSamples: [Sample] = [] { didSet { if liveSamples.isEmpty { liveFeed.send(nil) } } }
+    let liveFeed = PassthroughSubject<Sample?, Never>()
+    let diagnostics = BandDiagnostics()
     @Published var liveMessage = "Waiting for heart-rate service"
     @Published var workouts: [Workout] = []
     @Published var activeWorkout: Workout?
     private var todayVisible = false
     private var appActive = true
     static let refreshIdentifier = "personal.whooptracker.refresh"
+    static let processingIdentifier = "personal.whooptracker.sync"
     /// The live manager, so a background task launched by the system can reach it.
     static weak var current: BandManager?
     // Hooks for `HealthEngine`. The band only reports events; it contains no health logic.
@@ -127,9 +170,15 @@ enum BandSetupState: Equatable {
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(60))
                     self?.refreshBatteryIfStale()
+                    // Keep data fresh while the app stays open, not only when it is reopened.
+                    self?.requestAutoSync(.foreground)
                 }
             }
-        } else { scheduleBackgroundRefresh() }
+        } else {
+            scheduleBackgroundRefresh()
+            // Leave a pending connect for iOS to complete: it wakes the app when the band is back in range.
+            if selected == nil { reconnectSavedBand() }
+        }
     }
     private var batteryTimer: Task<Void, Never>?
     private func refreshBatteryIfStale() {
@@ -148,24 +197,47 @@ enum BandSetupState: Equatable {
     }
     func scheduleBackgroundRefresh() {
         let request = BGAppRefreshTaskRequest(identifier: Self.refreshIdentifier)
-        request.earliestBeginDate = Date().addingTimeInterval(HealthConstants.backgroundSyncAge)
+        request.earliestBeginDate = Date().addingTimeInterval(HealthConstants.backgroundRefreshInterval)
         try? BGTaskScheduler.shared.submit(request)
+        // A longer window iOS grants mostly overnight on the charger: enough to drain a long backlog.
+        let processing = BGProcessingTaskRequest(identifier: Self.processingIdentifier)
+        processing.earliestBeginDate = Date().addingTimeInterval(HealthConstants.processingInterval)
+        processing.requiresNetworkConnectivity = false
+        processing.requiresExternalPower = false
+        try? BGTaskScheduler.shared.submit(processing)
     }
-    /// A system-granted refresh window: sync once within a small budget, then stop cleanly.
-    func runBackgroundRefresh(_ task: BGAppRefreshTask) {
+    /// A system-granted window: reconnect if needed, sync once within the budget, then stop cleanly.
+    /// A sync stopped at the deadline keeps every acknowledged chunk; the next window resumes from the band's cursor.
+    func runBackgroundTask(_ task: BGTask, budget: TimeInterval) {
         scheduleBackgroundRefresh()
         var finished = false
         func finish(_ success: Bool) { guard !finished else { return }; finished = true; task.setTaskCompleted(success: success) }
         task.expirationHandler = { [weak self] in Task { @MainActor [weak self] in self?.stopSync(); finish(false) } }
-        requestAutoSync(.background)
-        guard syncing else { finish(true); return }
+        log.add("Background window (\(Int(budget)) s)")
         Task { @MainActor [weak self] in
-            let deadline = Date().addingTimeInterval(HealthConstants.backgroundSyncBudget)
+            let deadline = Date().addingTimeInterval(budget)
+            // Not connected: ask for the band, and give the link a few seconds to come up.
+            if self?.ready == false { self?.reconnectSavedBand() }
+            let connectBy = Date().addingTimeInterval(min(10, budget / 2))
+            while let self, !self.ready, Date() < connectBy { try? await Task.sleep(for: .milliseconds(500)) }
+            self?.requestAutoSync(.background)
             while let self, self.syncing, Date() < deadline { try? await Task.sleep(for: .seconds(1)) }
             if self?.syncing == true { self?.stopSync(); finish(false) } else { finish(true) }
         }
     }
-    @Published var liveDiagnostics = "No live requests yet"
+    /// Extra run time while a sync is going and the app is not in front, so a chunk is saved and acknowledged
+    /// instead of being cut off when iOS suspends the app a few seconds after a Bluetooth wake.
+    private var syncBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private func holdRunTimeForSync(_ hold: Bool) {
+        if hold, syncBackgroundTask == .invalid, !appActive {
+            syncBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "band-sync") { [weak self] in
+                Task { @MainActor [weak self] in self?.stopSync(); self?.holdRunTimeForSync(false) }
+            }
+        } else if !hold, syncBackgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(syncBackgroundTask); syncBackgroundTask = .invalid
+        }
+    }
+    var liveDiagnostics: String { get { diagnostics.liveDiagnostics } set { diagnostics.liveDiagnostics = newValue } }
     private var liveTrace: [String] = []
     private var liveWatch: Task<Void, Never>?
     private var connectionWatch: Task<Void, Never>?
@@ -314,6 +386,7 @@ enum BandSetupState: Equatable {
         let sample = Sample(id: UUID().uuidString, date: now, bpm: reading.bpm)
         liveSamples.append(sample)
         if liveSamples.count > 120 { liveSamples.removeFirst(liveSamples.count - 120) }
+        liveFeed.send(sample)
         liveMessage = "Live"
         onLiveReading?(reading, now)
         if activeWorkout != nil && activeWorkout?.pausedAt == nil {
@@ -375,10 +448,15 @@ enum BandSetupState: Equatable {
         workout.end = Date(); workouts.append(workout); activeWorkout = nil; saveWorkouts(); updateStreaming()
         onWorkoutEnded?(workout)
     }
-    @Published var packetCount = 0
-    @Published var savedDiagnostics = "No saved frames"
-    @Published var syncRecords = 0
-    @Published var rejectedRecords = 0
+    var packetCount: Int { get { diagnostics.packetCount } set { diagnostics.packetCount = newValue } }
+    var savedDiagnostics: String { get { diagnostics.savedDiagnostics } set { diagnostics.savedDiagnostics = newValue } }
+    var syncRecords: Int { get { diagnostics.syncRecords } set { diagnostics.syncRecords = newValue } }
+    var rejectedRecords: Int { get { diagnostics.rejectedRecords } set { diagnostics.rejectedRecords = newValue } }
+    /// Chunk writes run here, on their own database connection, so a disk sync never stalls scrolling.
+    /// The ACK is sent only after the write commits, so "saved before acknowledged" still holds.
+    private let persistQueue = DispatchQueue(label: "personal.sync.persist", qos: .userInitiated)
+    private var persistStore: HistoryStore?
+    private var lastDisconnect: Date?
     private var reconnectTask: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
     private var reconnectDelay = 2
@@ -417,7 +495,7 @@ enum BandSetupState: Equatable {
     private var lastClockRepair: Date?
     private var clockTask: Task<Void, Never>?
     private var clockSequence: UInt8?
-    @Published var syncing = false
+    @Published var syncing = false { didSet { if syncing != oldValue { holdRunTimeForSync(syncing) } } }
     @Published var ready = false
     @Published var lastSync: Date?
     private let notifications = [3, 4, 5].map { CBUUID(string: String(format: "610800%02x-8d6d-82b8-614a-1c8cb0f8dcc6", $0)) }
@@ -437,7 +515,7 @@ enum BandSetupState: Equatable {
                 activeWorkout = saved.first { $0.end == nil }
             }
             samples = try historyStore?.recent() ?? []
-            savedDiagnostics = try historyStore?.diagnostics() ?? "Storage unavailable"
+            persistStore = try HistoryStore(url: directory.appendingPathComponent("history.sqlite"))
             lastSync = UserDefaults.standard.object(forKey: "lastSync") as? Date
         } catch { fail("We couldn't open your saved data. Restart the app and try again.", error) }
         central = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionRestoreIdentifierKey: "personal.whoop.central"])
@@ -483,8 +561,18 @@ enum BandSetupState: Equatable {
         do {
             try historyStore?.replaySavedFrames()
             samples = try historyStore?.recent() ?? []
-            savedDiagnostics = try historyStore?.diagnostics() ?? "Storage unavailable"
+            loadSavedDiagnostics()
         } catch { fail("We couldn't reach your band. Try again.", error) }
+    }
+    /// The packet report scans thousands of frames, so it is built off the main thread and only when asked for.
+    func loadSavedDiagnostics() {
+        guard let url = historyStore?.url else { return }
+        let diagnostics = diagnostics
+        diagnostics.savedDiagnostics = "Loading…"
+        DispatchQueue.global(qos: .utility).async {
+            let text = (try? HistoryStore(url: url).diagnostics()) ?? "Storage unavailable"
+            DispatchQueue.main.async { diagnostics.savedDiagnostics = text }
+        }
     }
     func beginBandSetup() {
         guard activeWorkout == nil, !bandSetup.ownsConnection else { return }
@@ -896,6 +984,8 @@ enum BandSetupState: Equatable {
             case .chargingOn: charging = true
             case .chargingOff: charging = false
             }
+            // Any message from the band wakes a suspended app for a few seconds: use it to catch up.
+            if !appActive { requestAutoSync(.reconnect) }
         }
         if checkingClock, HistoryProtocol.matchesResponse(frame, command: .getClock, sequence: clockSequence), let date = HistoryProtocol.clockResponse(frame) {
             handleClockReading(date); return
@@ -931,43 +1021,42 @@ enum BandSetupState: Equatable {
                 liveSyncCheck?.firstHistoryAt = ProcessInfo.processInfo.systemUptime
             }
             syncRecords += 1
-            if HistoryProtocol.sample(frame, device: device) == nil { rejectedRecords += 1 }
         }
         // Bound memory even if a firmware never supplies the expected batch marker.
         if batch.count > 512 { fail("Unexpectedly large sync batch; stopped without acknowledging it"); return }
+        guard let historyStore else { fail("History storage unavailable"); return }
         do {
-            guard let historyStore else { fail("History storage unavailable"); return }
             if let token = HistoryProtocol.token(frame) {
-                let started = Date()
-                let records = batch.filter { $0.first == 0x2f }.count
-                let newest = batch.compactMap { HistoryProtocol.sample($0, device: device)?.date }.max()
-                try historyStore.persist(batch, device: device, cursor: token); batch = []
-                liveSyncCheck?.committedRecords += records
-                chunkCount += 1; recordsSeen += records
-                let cursor = token.map { String(format: "%02X", $0) }.joined()
-                log.add("Chunk \(chunkCount): \(records) records, cursor \(cursor), saved in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
-                if records > 0 { noProgressRestarts = 0 } else if token == lastEndCursor { noProgressRestarts += 1 }
-                lastEndCursor = token
-                if let newest {
-                    let behind = max(0, Int(Date().timeIntervalSince(newest) / 60))
-                    status = "Synced up to \(newest.formatted(date: .omitted, time: .shortened)) · \(behind) min behind, continuing"
+                let frames = batch; batch = []
+                persistChunk(frames, device: device, cursor: token) { [weak self] outcome in
+                    guard let self else { return }
+                    let cursor = token.map { String(format: "%02X", $0) }.joined()
+                    self.log.add("Chunk \(self.chunkCount): \(outcome.records) records, cursor \(cursor), saved in \(outcome.milliseconds) ms")
+                    if outcome.records > 0 { self.noProgressRestarts = 0 } else if token == self.lastEndCursor { self.noProgressRestarts += 1 }
+                    self.lastEndCursor = token
+                    if let newest = outcome.newest {
+                        let behind = max(0, Int(Date().timeIntervalSince(newest) / 60))
+                        self.status = behind <= 1 ? "Syncing…" : "Catching up · \(Self.behindText(minutes: behind)) behind"
+                    }
+                    self.sendAcknowledge(token)
                 }
-                sendAcknowledge(token)
             } else if HistoryProtocol.complete(frame) {
-                let finalRecords = batch.filter { $0.first == 0x2f }.count
-                try historyStore.persist(batch, device: device); batch = []
-                liveSyncCheck?.committedRecords += finalRecords
-                finishLiveSyncCheck("Sync completed.")
-                samples = try historyStore.recent(); syncing = false; timeout?.cancel()
-                autoSyncFailures = 0; ackWatch?.cancel(); lastAck = nil; log.add("Sync complete · \(syncRecords) records in \(chunkCount) chunks")
-                lastSync = Date(); UserDefaults.standard.set(lastSync, forKey: "lastSync"); status = syncRecords == 0 ? "Sync complete · no history records received" : "Sync complete · \(syncRecords) records, \(rejectedRecords) without decoded HR"
-                savedDiagnostics = try historyStore.diagnostics()
-                pendingCommand = nil
-                updateStreaming()
-                onHistoryChanged?()
-                try? historyStore.pruneOptical(before: Date().addingTimeInterval(-14 * 86400))
-                requestBattery()
-                maybeSpotCheck()
+                let frames = batch; batch = []
+                persistChunk(frames, device: device, cursor: nil) { [weak self] _ in
+                    guard let self else { return }
+                    self.finishLiveSyncCheck("Sync completed.")
+                    self.samples = (try? historyStore.recent()) ?? self.samples; self.syncing = false; self.timeout?.cancel()
+                    self.autoSyncFailures = 0; self.ackWatch?.cancel(); self.lastAck = nil
+                    self.log.add("Sync complete · \(self.syncRecords) records in \(self.chunkCount) chunks")
+                    self.lastSync = Date(); UserDefaults.standard.set(self.lastSync, forKey: "lastSync")
+                    self.status = "Up to date"
+                    self.pendingCommand = nil
+                    self.updateStreaming()
+                    self.onHistoryChanged?()
+                    try? historyStore.pruneOptical(before: Date().addingTimeInterval(-14 * 86400))
+                    self.requestBattery()
+                    self.maybeSpotCheck()
+                }
             } else if let pendingCommand, HistoryProtocol.matchesResponse(frame, command: pendingCommand, sequence: pendingSequence) {
                 // Result 2 is pending, not a completed command. Keep the request open.
                 lastProgress = Date()
@@ -982,7 +1071,39 @@ enum BandSetupState: Equatable {
                 default: break
                 }
             }
-        } catch { log.add("Could not save history: \(error.localizedDescription)"); fail("We couldn't save your band's data. Sync again in a moment.") }
+        }
+    }
+    private struct ChunkOutcome { var records: Int; var rejected: Int; var newest: Date?; var milliseconds: Int }
+    /// Saves a chunk on the persistence queue, then calls `done` on the main actor, but only if the same
+    /// connection and sync are still running: a late write never acknowledges into a newer session.
+    private func persistChunk(_ frames: [[UInt8]], device: String, cursor: [UInt8]?, done: @escaping (ChunkOutcome) -> Void) {
+        guard let store = persistStore ?? historyStore else { fail("History storage unavailable"); return }
+        let generation = connectionGeneration
+        persistQueue.async { [weak self] in
+            let started = Date()
+            let records = frames.filter { $0.first == 0x2f }
+            let decoded = records.compactMap { HistoryProtocol.sample($0, device: device) }
+            let result = Result { try store.persist(frames, device: device, cursor: cursor) }
+            let outcome = ChunkOutcome(records: records.count, rejected: records.count - decoded.count, newest: decoded.map(\.date).max(),
+                                       milliseconds: Int(Date().timeIntervalSince(started) * 1000))
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.connectionGeneration == generation, self.syncing else { return }
+                switch result {
+                case .success:
+                    self.lastProgress = Date()
+                    self.rejectedRecords += outcome.rejected
+                    self.liveSyncCheck?.committedRecords += outcome.records
+                    if cursor != nil { self.chunkCount += 1; self.recordsSeen += outcome.records }
+                    done(outcome)
+                case .failure(let error):
+                    self.log.add("Could not save history: \(error.localizedDescription)")
+                    self.fail("We couldn't save your band's data. Sync again in a moment.")
+                }
+            }
+        }
+    }
+    static func behindText(minutes: Int) -> String {
+        minutes < 60 ? "\(minutes) min" : minutes < 48 * 60 ? "\(minutes / 60) h" : "\(minutes / 1440) days"
     }
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard peripheral === selected else { return }
@@ -1000,7 +1121,16 @@ enum BandSetupState: Equatable {
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         if finishRetirement(peripheral) { return }
         guard peripheral === selected else { return }
+        let quickRepeat = lastDisconnect.map { Date().timeIntervalSince($0) < 10 } ?? false
+        lastDisconnect = Date()
         recoverConnection(error?.localizedDescription ?? "The band disconnected.")
+        // A pending connect costs nothing while waiting and survives suspension; an app timer does not run
+        // in the background. Only a band that keeps dropping straight away waits for the backoff timer.
+        if !quickRepeat || !appActive, selected == nil, retiringPeripheral == nil, !bandSetup.ownsConnection,
+           peripheral.identifier == savedBandID {
+            reconnectTask?.cancel()
+            openConnection(peripheral)
+        }
     }
 
     private func watchConnection(_ peripheral: CBPeripheral) {
@@ -1022,7 +1152,12 @@ enum BandSetupState: Equatable {
     }
 
     private func scheduleReconnect(waitingForRange: Bool = false) {
-        guard savedBandID != nil, !bandSetup.ownsConnection, retiringPeripheral == nil else { return }
+        guard let savedBandID, !bandSetup.ownsConnection, retiringPeripheral == nil else { return }
+        // Suspended apps run no timers: leave a pending connect for iOS to complete instead.
+        if !appActive, selected == nil, central.state == .poweredOn,
+           let peripheral = central.retrievePeripherals(withIdentifiers: [savedBandID]).first {
+            openConnection(peripheral); return
+        }
         status = waitingForRange ? "Band out of reach" : "Reconnecting to your band…"
         let delay = reconnectDelay
         reconnectDelay = min(delay * 2, 60)
@@ -1104,13 +1239,27 @@ import os
         if let text = try? String(contentsOf: url, encoding: .utf8) { lines = text.split(separator: "\n").map(String.init).suffix(Self.limit) }
     }
 
+    private let writer = DispatchQueue(label: "personal.blelog", qos: .utility)
+    private var writeScheduled = false
+
+    /// Rewriting the whole 1,000-line file on every event (several per sync chunk) ran on the main thread.
+    /// Now events batch for two seconds and the file is written in the background.
     func add(_ event: String) {
         logger.log("\(event, privacy: .public)")
-        lines.append(Date().formatted(.dateTime.month(.abbreviated).day().hour().minute().second()) + "  " + event)
+        lines.append(Self.stamp.string(from: Date()) + "  " + event)
         if lines.count > Self.limit { lines.removeFirst(lines.count - Self.limit) }
-        try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+        guard !writeScheduled else { return }
+        writeScheduled = true
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self else { return }
+            self.writeScheduled = false
+            let text = self.lines.joined(separator: "\n"), url = self.url
+            self.writer.async { try? text.write(to: url, atomically: true, encoding: .utf8) }
+        }
     }
+    private static let stamp: DateFormatter = { let f = DateFormatter(); f.dateFormat = "MMM d HH:mm:ss"; return f }()
 
-    func clear() { lines = []; try? FileManager.default.removeItem(at: url) }
+    func clear() { lines = []; let url = url; writer.async { try? FileManager.default.removeItem(at: url) } }
     var text: String { lines.isEmpty ? "No connection events yet" : lines.joined(separator: "\n") }
 }

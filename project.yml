@@ -29,8 +29,8 @@ targets:
         CFBundleDisplayName: Pulse
         NSBluetoothAlwaysUsageDescription: Connect to your WHOOP band to read your own tracking data.
         NSMotionUsageDescription: Pulse counts your steps with your iPhone's motion sensors.
-        UIBackgroundModes: [bluetooth-central, fetch]
-        BGTaskSchedulerPermittedIdentifiers: [personal.whooptracker.refresh]
+        UIBackgroundModes: [bluetooth-central, fetch, processing]
+        BGTaskSchedulerPermittedIdentifiers: [personal.whooptracker.refresh, personal.whooptracker.sync]
         NSSupportsLiveActivities: true
         UILaunchScreen:
           UIColorName: LaunchBackground

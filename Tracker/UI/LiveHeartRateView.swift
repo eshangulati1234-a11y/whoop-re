@@ -11,10 +11,10 @@ struct HeartHealthView: View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let state = store.linkState(at: context.date)
             ScrollView {
-                VStack(spacing: 16) {
+                VStack(spacing: 18) {
                     header(state)
-                    metricsGrid(state)
-                    traceCard
+                    liveHero(state)
+                    chips
                     statsCard
                     zonesCard
                 }
@@ -31,12 +31,42 @@ struct HeartHealthView: View {
 
     private func header(_ state: LinkState) -> some View {
         HStack(alignment: .bottom) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Heart").sectionLabel(size: 12, tracking: 2)
-                Text("Heart health").font(.headline)
-            }
             Spacer()
             ConnectionChip(state: state)
+        }
+    }
+
+    private func liveHero(_ state: LinkState) -> some View {
+        let bpm = state.isLive ? store.current?.bpm : nil
+        let zone = bpm.flatMap { ZoneBand.band(for: $0, maxHR: maxHR) }
+        let tint = zone?.color ?? Palette.heart
+        return ZStack {
+            HeartbeatAura(color: tint, bpm: bpm).padding(-24)
+            LiveOrbit(points: store.trace, maxHR: maxHR) {
+                VStack(spacing: 0) {
+                    Text(bpm.map(String.init) ?? "—").font(Typo.number(76)).foregroundStyle(bpm == nil ? Palette.muted : Palette.text)
+                        .contentTransition(.numericText())
+                    Text(bpm == nil ? state.title.uppercased() : (zone.map { $0.intensity.uppercased() } ?? "BPM · RESTING"))
+                        .font(Typo.label(12, weight: .bold)).tracking(2.2).foregroundStyle(tint)
+                }
+            }
+            .frame(maxWidth: 340)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(bpm.map { "Heart rate \($0) beats per minute" + (zone.map { ", \($0.title)" } ?? "") } ?? state.detail)
+    }
+
+    private var chips: some View {
+        let resting = store.calibration.restingHR.map { Int($0.rounded()) } ?? store.lastSleep?.sleepingHR
+        let hrv = store.lastSleep?.hrv
+        let respiration = store.lastSleep?.respiratoryRate
+        return LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+            MetricChip(label: "Resting", value: resting.map { "\($0) bpm" } ?? "—", color: Palette.heart)
+            MetricChip(label: "HRV", value: hrv.map { "\(Int($0.rounded())) ms" } ?? "—", color: Palette.sleep)
+            MetricChip(label: "Breathing", value: respiration.map { String(format: "%.1f /min", $0) } ?? "—", color: Palette.strain)
+            MetricChip(label: "Max", value: "\(maxHR) bpm", color: Palette.calories)
         }
     }
 

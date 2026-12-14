@@ -16,6 +16,7 @@ struct DeviceView: View {
 }
 
 struct DeviceSections: View {
+    @AppStorage("developerMode") private var developerMode = false
     @EnvironmentObject private var band: BandManager
     @EnvironmentObject private var store: DisplayStore
     @EnvironmentObject private var router: Router
@@ -40,8 +41,8 @@ struct DeviceSections: View {
     }
 
     private func header(_ state: LinkState) -> some View {
-        HStack(alignment: .bottom) {
-            Text("Device").font(Typo.number(42))
+        // The navigation bar already says "Device"; only the connection state goes here.
+        HStack {
             Spacer()
             ConnectionChip(state: state)
         }
@@ -71,12 +72,13 @@ struct DeviceSections: View {
                         Text("Your band").sectionLabel(size: 11, tracking: 2)
                         Text(band.savedBandName ?? band.selected?.name ?? (band.hasSavedBand ? "WHOOP 4.0" : "No band paired")).font(Typo.number(26))
                             .minimumScaleFactor(0.7).lineLimit(2)
-                        Text(band.ready && !band.syncing ? "Connected" : band.status).font(Typo.body(12)).foregroundStyle(Palette.muted)
+                        if developerMode { Text(band.status).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted) }
+                        else if band.syncing { Text("Syncing").font(Typo.body(12)).foregroundStyle(Palette.muted) }
                     }
                     Spacer(minLength: 0)
                 }
                 if band.otherAppLikely && !band.ready {
-                    Text("Still can't find your band. Close the WHOOP app (swipe it away) and keep the band near your phone.")
+                    Text("Close the WHOOP app and keep the band nearby.")
                         .font(Typo.body(12, weight: .medium)).foregroundStyle(Palette.calories).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 bandStatusRow
@@ -180,7 +182,7 @@ struct DeviceSections: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Band settings").font(Typo.body(14, weight: .semibold)).foregroundStyle(Palette.text)
-                    Text("Calibration and band clock").font(Typo.body(12)).foregroundStyle(Palette.muted)
+                    Text("Wear location, calibration, pairing").font(Typo.body(12)).foregroundStyle(Palette.muted)
                 }
                 Spacer()
                 Image(systemName: "chevron.right").font(.system(size: 13, weight: .bold)).foregroundStyle(Palette.muted)
@@ -426,6 +428,7 @@ struct AdvancedSections: View {
 
     var body: some View {
         VStack(spacing: 16) {
+                WearLocationCard()
                 if band.hasSavedBand {
                     Card {
                         Button("Replace band") { router.showingBandSetup = true }
@@ -434,8 +437,18 @@ struct AdvancedSections: View {
                     }
                 }
                 Card(padding: 0) {
-                    NavigationLink { CalibrationView() } label: { SettingLinkLabel(title: "Calibration", subtitle: "Baselines, zones and learning progress") }
+                    NavigationLink { CalibrationView() } label: { SettingLinkLabel(title: "Calibration", subtitle: "Baselines and zones") }
                         .buttonStyle(CardPressStyle()).padding(.horizontal, 16)
+                }
+                if developerMode {
+                Card {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Posture data").sectionLabel(size: 12, tracking: 1.8)
+                        ShareLink(item: PostureExport(), preview: SharePreview("Pulse minutes.csv")) {
+                            Label("Export last 36 hours", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(PillButtonStyle(kind: .secondary, height: 48))
+                    }
                 }
                 Card {
                     VStack(alignment: .leading, spacing: 12) {
@@ -444,11 +457,8 @@ struct AdvancedSections: View {
                         Button("Check now") { band.checkClock() }
                             .buttonStyle(PillButtonStyle(kind: .secondary, height: 48))
                             .disabled(!band.ready || band.syncing || band.repairingClock)
-                        Text("Checked each time the band connects, and set to your iPhone's time if it is off.")
-                            .font(Typo.body(12)).foregroundStyle(Palette.muted)
                     }
                 }
-                if developerMode {
                 Card {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Live HR during sync").font(.headline)
@@ -457,7 +467,7 @@ struct AdvancedSections: View {
                         Button("Test live HR during sync") { band.checkLiveDuringSync() }
                             .buttonStyle(PillButtonStyle(kind: .secondary, height: 48))
                             .disabled(!band.canCheckLiveSync)
-                        if band.syncing, let sample = band.liveSamples.last {
+                        if band.syncing, let sample = band.liveSamples.last { // dev-only; refreshed by the timeline below
                             TimelineView(.periodic(from: .now, by: 1)) { context in
                                 if context.date.timeIntervalSince(sample.date) <= 10 {
                                     Label("\(sample.bpm) BPM · Syncing history", systemImage: "heart")
@@ -474,46 +484,51 @@ struct AdvancedSections: View {
                     }
                 }
                 ConnectionLogCard(log: band.log)
-                Card {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Live diagnostics").sectionLabel(size: 12, tracking: 1.8)
-                        ShareLink(item: band.liveDiagnostics) { Label("Share live diagnostics", systemImage: "square.and.arrow.up") }
-                            .font(Typo.body(14, weight: .semibold)).frame(minHeight: 44)
-                        DisclosureGroup("Show details") {
-                            Text(band.liveDiagnostics).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
-                                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
-                        }
-                        .font(Typo.body(13)).tint(Palette.muted)
-                    }
-                }
-                Card {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Saved records").sectionLabel(size: 12, tracking: 1.8)
-                        row("Valid frames this session", band.packetCount)
-                        row("Saved heart rate readings", band.samples.count)
-                        HStack {
-                            Text("Typical gap between history readings").font(Typo.body(13)).foregroundStyle(Palette.muted)
-                            Spacer()
-                            Text(HRTimeline.medianGapSeconds(band.samples).map { "\(Int($0.rounded())) s" } ?? "—").font(Typo.body(13, weight: .semibold))
-                        }
-                        row("History records this sync", band.syncRecords)
-                        row("Records without decoded heart rate", band.rejectedRecords)
-                        Hairline()
-                        Button("Reprocess saved records") { band.refreshDiagnostics() }
-                            .buttonStyle(PillButtonStyle(kind: .secondary, height: 48))
-                        ShareLink(item: band.savedDiagnostics) { Label("Share record diagnostics", systemImage: "square.and.arrow.up") }
-                            .font(Typo.body(14, weight: .semibold)).frame(minHeight: 44)
-                        DisclosureGroup("Show packet details") {
-                            Text(band.savedDiagnostics).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
-                                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
-                        }
-                        .font(Typo.body(13)).tint(Palette.muted)
-                        Text("Raw records are saved on this iPhone before the band is told they were received.")
-                            .font(Typo.body(12)).foregroundStyle(Palette.muted)
-                    }
-                }
+                DiagnosticsCards(diagnostics: band.diagnostics)
                 }
         }
+    }
+
+}
+
+/// Developer-only counters. Observes `BandDiagnostics`, which changes on every packet, so nothing else re-renders.
+private struct DiagnosticsCards: View {
+    @ObservedObject var diagnostics: BandDiagnostics
+    @EnvironmentObject private var band: BandManager
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Live diagnostics").sectionLabel(size: 12, tracking: 1.8)
+                ShareLink(item: diagnostics.liveDiagnostics) { Label("Share live diagnostics", systemImage: "square.and.arrow.up") }
+                    .font(Typo.body(14, weight: .semibold)).frame(minHeight: 44)
+                DisclosureGroup("Show details") {
+                    Text(diagnostics.liveDiagnostics).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
+                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
+                }
+                .font(Typo.body(13)).tint(Palette.muted)
+            }
+        }
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Saved records").sectionLabel(size: 12, tracking: 1.8)
+                row("Valid frames this session", diagnostics.packetCount)
+                row("Saved heart rate readings", band.samples.count)
+                row("History records this sync", diagnostics.syncRecords)
+                row("Records without decoded heart rate", diagnostics.rejectedRecords)
+                Hairline()
+                Button("Reprocess saved records") { band.refreshDiagnostics() }
+                    .buttonStyle(PillButtonStyle(kind: .secondary, height: 48))
+                ShareLink(item: diagnostics.savedDiagnostics) { Label("Share record diagnostics", systemImage: "square.and.arrow.up") }
+                    .font(Typo.body(14, weight: .semibold)).frame(minHeight: 44)
+                DisclosureGroup("Show packet details") {
+                    Text(diagnostics.savedDiagnostics).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondary)
+                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
+                }
+                .font(Typo.body(13)).tint(Palette.muted)
+            }
+        }
+        .onAppear { band.loadSavedDiagnostics() }
     }
 
     private func row(_ title: String, _ value: Int) -> some View {
@@ -572,5 +587,58 @@ struct AboutRow: View {
                 .font(Typo.body(11)).foregroundStyle(Palette.muted).multilineTextAlignment(.center)
         }
         .padding(.top, 8)
+    }
+}
+
+// MARK: - Wear location
+
+/// Wrist or bicep, and since when. Movement and posture are read with the location worn at the time.
+struct WearLocationCard: View {
+    @State private var history = WearHistory.load()
+    @State private var since = Date()
+
+    private var location: Binding<WearLocation> {
+        Binding(get: { history.current }, set: { apply($0, since: Date()) })
+    }
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Worn on").sectionLabel(size: 12, tracking: 1.8)
+                Picker("Worn on", selection: location) {
+                    ForEach(WearLocation.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                if let changed = history.lastChange {
+                    DatePicker("Since", selection: Binding(get: { changed }, set: { apply(history.current, since: $0) }),
+                               in: Date().addingTimeInterval(-7 * 86400)...Date())
+                        .font(Typo.body(14)).foregroundStyle(Palette.secondary)
+                }
+                if history.current == .bicep {
+                    Text("Sleep uses arm posture. Take a short walk so Pulse learns how the band sits.")
+                        .font(Typo.body(12)).foregroundStyle(Palette.muted)
+                }
+            }
+        }
+    }
+
+    private func apply(_ location: WearLocation, since date: Date) {
+        var next = history
+        next.set(location, since: date)
+        guard next != history else { return }
+        next.save()
+        history = next
+        since = date
+        AppModel.shared.health.wearLocationChanged()
+    }
+}
+
+/// The CSV is built only when the share sheet asks for it.
+struct PostureExport: Transferable {
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .commaSeparatedText) { _ in
+            Data(await MainActor.run { AppModel.shared.health.postureCSV() }.utf8)
+        }
+        .suggestedFileName("Pulse minutes.csv")
     }
 }

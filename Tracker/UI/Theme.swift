@@ -15,44 +15,57 @@ extension Color {
     }
 }
 
+/// Pulse is dark-first: deep near-black surfaces so the coloured scores carry the screen.
 enum Palette {
-    static let background = Color(uiColor: .systemGroupedBackground)
-    static let card = Color(uiColor: .secondarySystemGroupedBackground)
-    static let raised = Color(uiColor: .tertiarySystemGroupedBackground)
-    static let track = Color(uiColor: .quaternarySystemFill)
-    static let hairline = Color(uiColor: .separator).opacity(0.35)
-    static let border = Color(uiColor: .separator)
+    static let background = Color(hex: 0x05070A)
+    static let card = Color(hex: 0x0F1318)
+    static let raised = Color(hex: 0x181D24)
+    static let track = Color.white.opacity(0.07)
+    static let hairline = Color.white.opacity(0.07)
+    static let border = Color.white.opacity(0.12)
 
-    static let text = Color.primary
-    static let secondary = Color.secondary
-    static let muted = Color.secondary
-    static let onAccent = Color.white
+    static let text = Color(hex: 0xF4F6F8)
+    static let secondary = Color(hex: 0xA3ACB7)
+    static let muted = Color(hex: 0x6E7884)
+    static let onAccent = Color.black
 
-    static let strain = Color(uiColor: .systemBlue)
-    static let green = Color(uiColor: .systemGreen)
-    static let yellow = Color(uiColor: .systemYellow)
-    static let orange = Color(uiColor: .systemOrange)
-    static let red = Color(uiColor: .systemRed)
-    static let heart = Color(uiColor: .systemRed)
-    static let calories = Color(uiColor: .systemOrange)
-    static let restingCalories = Color(uiColor: .systemOrange).opacity(0.45)
+    static let strain = Color(hex: 0x2E9BFF)
+    static let strainEnd = Color(hex: 0x00E0FF)
+    static let green = Color(hex: 0x1FE07A)
+    static let yellow = Color(hex: 0xFFD23F)
+    static let orange = Color(hex: 0xFF9F0A)
+    static let red = Color(hex: 0xFF3B5C)
+    static let heart = Color(hex: 0xFF3B5C)
+    static let calories = Color(hex: 0xFF9F0A)
+    static let restingCalories = Color(hex: 0xFF9F0A).opacity(0.45)
 
-    static let sleep = Color(uiColor: .systemIndigo)
-    static let rem = Color(uiColor: .systemPurple)
-    static let deep = Color(uiColor: .systemIndigo)
-    static let awake = Color.secondary
+    static let sleep = Color(hex: 0x8B7CFF)
+    static let sleepEnd = Color(hex: 0xC26BFF)
+    static let rem = Color(hex: 0xC26BFF)
+    static let deep = Color(hex: 0x5B4BFF)
+    static let awake = Color(hex: 0x6E7884)
 
-    static let zone1 = Color(uiColor: .systemBlue)
-    static let zone2 = Color(uiColor: .systemGreen)
-    static let zone3 = Color(uiColor: .systemYellow)
-    static let zone4 = Color(uiColor: .systemOrange)
-    static let zone5 = Color(uiColor: .systemRed)
+    static let zone1 = Color(hex: 0x2E9BFF)
+    static let zone2 = Color(hex: 0x1FE07A)
+    static let zone3 = Color(hex: 0xFFD23F)
+    static let zone4 = Color(hex: 0xFF9F0A)
+    static let zone5 = Color(hex: 0xFF3B5C)
+
+    /// The ring's second stop: each score sweeps from its colour into a lighter neighbour.
+    static func sweepEnd(for color: Color) -> Color {
+        if color == strain { return strainEnd }
+        if color == sleep { return sleepEnd }
+        if color == green { return Color(hex: 0x9BFF5C) }
+        if color == yellow { return Color(hex: 0xFFF27A) }
+        if color == red { return Color(hex: 0xFF7A59) }
+        return color.opacity(0.75)
+    }
 }
 
 enum Typo {
     /// Scalable system numerals for health metrics and durations.
     static func number(_ size: CGFloat) -> Font {
-        .system(size: UIFontMetrics(forTextStyle: .title1).scaledValue(for: size), weight: .semibold).monospacedDigit()
+        .system(size: UIFontMetrics(forTextStyle: .title1).scaledValue(for: size), weight: .bold, design: .rounded).monospacedDigit()
     }
     /// Scalable section and control labels.
     static func label(_ size: CGFloat = 12, weight: Font.Weight = .semibold) -> Font {

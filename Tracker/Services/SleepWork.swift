@@ -11,6 +11,8 @@ struct SleepWorkInput {
     var readings: [WorkoutReading]
     var corrections: [String: DateInterval]
     var napDecisions: [String: Bool]
+    /// Nights waking on or after this are rescored on every run (the wear location changed recently).
+    var rescoreFrom: Date? = nil
 }
 
 struct SleepWorkOutput {
@@ -46,7 +48,8 @@ enum SleepWork {
             // Recent nights are always refreshed; older ones only when they were never computed.
             for offset in stride(from: 28, through: 0, by: -1) {
                 let wakeDay = today - offset
-                guard offset <= 2 || known[wakeDay] == nil else { continue }
+                let rescore = input.rescoreFrom.map { wakeDay >= dayNumber($0) } ?? false
+                guard offset <= 2 || known[wakeDay] == nil || rescore else { continue }
                 guard let dayStart = calendar.date(byAdding: .day, value: -offset, to: todayStart), var session = night(ending: dayStart, now: now) else { continue }
                 session = complete(session, wakeDay: wakeDay, dayStart: dayStart, known: known)
                 known[wakeDay] = session
@@ -64,10 +67,10 @@ enum SleepWork {
 
         func minuteSeries(from: Date, to: Date) -> [MinuteHR?] {
             guard to > from else { return [] }
-            let history = (try? store.samples(from: from, to: to)) ?? []
+            let history = (try? store.sampleMinutes(from: from, to: to)) ?? [:]
             let live = (try? store.liveMinutes(from: from, to: to)) ?? []
             let details = (try? store.historyMinutes(from: from, to: to)) ?? [:]
-            return HRTimeline.minuteSeries(history: history, live: live, workoutReadings: input.readings, details: details, from: from, to: to)
+            return HRTimeline.minuteSeries(sampleMinutes: history, live: live, workoutReadings: input.readings, details: details, from: from, to: to)
         }
 
         /// The night ending on `dayStart`, searched from 18:00 the day before to 14:00.

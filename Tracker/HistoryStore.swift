@@ -7,8 +7,9 @@ struct Sample: Codable, Identifiable {
     var bpm: Int
 }
 
-/// Call only on the manager's serial executor. A batch is durable before ACK.
-final class HistoryStore {
+/// One connection per thread: each instance is used from a single queue at a time (main, the sync
+/// persistence queue, or a worker). A batch is durable before ACK.
+final class HistoryStore: @unchecked Sendable {
     let url: URL
     private var db: OpaquePointer?
     enum Failure: Error { case database(String) }
@@ -52,6 +53,8 @@ final class HistoryStore {
             }
             // Raw optical (light sensor) frames from short spot checks, kept for blood-oxygen decoding.
             try execute("CREATE TABLE IF NOT EXISTS optical_frames(received REAL NOT NULL, payload BLOB NOT NULL); CREATE INDEX IF NOT EXISTS optical_received ON optical_frames(received);")
+            // Revision de-duplication looks up the newest row per key; without this index it scanned the whole table.
+            try execute("CREATE INDEX IF NOT EXISTS metric_revisions_key ON metric_revisions(key,id);")
         } catch { sqlite3_close(db); db = nil; throw error }
     }
     private static let v5Schema = """
@@ -156,8 +159,9 @@ final class HistoryStore {
         try execute("BEGIN IMMEDIATE")
         do { try storeRecords(records); try execute("COMMIT") } catch { try? execute("ROLLBACK"); throw error }
     }
-    /// Decoded minutes in `[from, to)`, keyed by minute number.
-    func historyMinutes(from: Date, to: Date) throws -> [Int64: HistoryMinute] {
+    /// Decoded minutes in `[from, to)`, keyed by minute number. Movement is rescaled to wrist-equivalent values
+    /// for minutes worn on the upper arm, and each minute carries its mean gravity direction for posture.
+    func historyMinutes(from: Date, to: Date, wear: WearHistory = .load()) throws -> [Int64: HistoryMinute] {
         let statement = try prepare("SELECT minute,bpm_avg,bpm_min,bpm_max,count,motion,rr_pairs,rr_sumsq,red_ir,skin_raw FROM history_minutes WHERE minute>=? AND minute<?")
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int64(statement, 1, Int64(floor(from.timeIntervalSince1970 / 60))); sqlite3_bind_int64(statement, 2, Int64(ceil(to.timeIntervalSince1970 / 60)))
@@ -168,6 +172,20 @@ final class HistoryStore {
             result[minute] = HistoryMinute(minute: minute, bpmAverage: sqlite3_column_double(statement, 1), bpmMinimum: Int(sqlite3_column_int(statement, 2)), bpmMaximum: Int(sqlite3_column_int(statement, 3)),
                                            count: Int(sqlite3_column_int(statement, 4)), motion: optional(5), rrPairs: Int(sqlite3_column_int(statement, 6)), rrSumSquares: sqlite3_column_double(statement, 7),
                                            redIR: optional(8), skinRaw: optional(9))
+        }
+        // Mean gravity per minute straight from the per-second records (no schema change needed).
+        let gravity = try prepare("SELECT time/60,AVG(gx),AVG(gy),AVG(gz) FROM records WHERE time>=? AND time<? AND gx IS NOT NULL GROUP BY time/60")
+        defer { sqlite3_finalize(gravity) }
+        sqlite3_bind_int64(gravity, 1, Int64(floor(from.timeIntervalSince1970 / 60)) * 60); sqlite3_bind_int64(gravity, 2, Int64(ceil(to.timeIntervalSince1970 / 60)) * 60)
+        while sqlite3_step(gravity) == SQLITE_ROW {
+            let minute = sqlite3_column_int64(gravity, 0)
+            result[minute]?.gravity = (1...3).map { sqlite3_column_double(gravity, Int32($0)) }
+        }
+        if wear.includesUpperArm(from: from, to: to) {
+            for (minute, value) in result where value.motion != nil {
+                let scale = wear.location(at: Date(timeIntervalSince1970: Double(minute) * 60)).motionToWrist
+                result[minute]?.motion = value.motion! * scale
+            }
         }
         return result
     }
@@ -350,6 +368,30 @@ final class HistoryStore {
         }
         guard code == SQLITE_DONE else { throw Failure.database("History query failed") }
         return result
+    }
+    /// History samples in `[from, to)` grouped per minute inside SQLite, keyed by minute number.
+    /// Same values as bucketing `samples(from:to:)` by minute, without building one object per second of data
+    /// (a day is ~86,000 rows; the engines only ever need minutes).
+    func sampleMinutes(from: Date, to: Date) throws -> [Int64: MinuteHR] {
+        let lo = from.timeIntervalSince1970, hi = to.timeIntervalSince1970
+        guard lo.isFinite, hi.isFinite, lo >= 0 else { throw Failure.database("Invalid date range") }
+        let statement = try prepare("SELECT CAST(time/60 AS INTEGER) AS m,AVG(bpm),MIN(bpm),MAX(bpm),COUNT(*) FROM samples WHERE time>=? AND time<? AND bpm>0 AND bpm<=300 GROUP BY m")
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_double(statement, 1, lo); sqlite3_bind_double(statement, 2, hi)
+        var result: [Int64: MinuteHR] = [:]; var code = sqlite3_step(statement)
+        while code == SQLITE_ROW {
+            let minute = sqlite3_column_int64(statement, 0)
+            result[minute] = MinuteHR(minute: minute, average: sqlite3_column_double(statement, 1), minimum: Int(sqlite3_column_int(statement, 2)),
+                                      maximum: Int(sqlite3_column_int(statement, 3)), count: Int(sqlite3_column_int(statement, 4)))
+            code = sqlite3_step(statement)
+        }
+        guard code == SQLITE_DONE else { throw Failure.database("History query failed") }
+        return result
+    }
+    /// Runs `body` in one transaction: one disk sync for many small writes instead of one each.
+    func transaction<T>(_ body: () throws -> T) throws -> T {
+        try execute("BEGIN IMMEDIATE")
+        do { let value = try body(); try execute("COMMIT"); return value } catch { try? execute("ROLLBACK"); throw error }
     }
     /// Local-day numbers (days since 1970, shifted by `tzOffset` seconds) that have any stored heart-rate data in `[from, to)`.
     func daysWithData(from: Date, to: Date, tzOffset: Int) throws -> Set<Int> {
