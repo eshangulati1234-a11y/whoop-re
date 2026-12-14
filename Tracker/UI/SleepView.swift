@@ -113,16 +113,35 @@ struct SleepDetailSections: View {
     private func heroCard(_ sleep: DisplaySleep) -> some View {
         Card(padding: 20) {
             VStack(spacing: 20) {
-                RingView(progress: sleep.performance, color: Palette.sleep, size: 184, lineWidth: 7) {
-                    VStack(spacing: 2) {
-                        HStack(alignment: .firstTextBaseline, spacing: 1) {
-                            Text("\(Int((sleep.performance * 100).rounded()))").font(Typo.number(68))
-                            Text("%").font(Typo.number(26))
+                ZStack {
+                    HeartbeatAura(color: Palette.sleep, bpm: nil).padding(-20)
+                    NightDial(sleep: sleep) {
+                        VStack(spacing: 2) {
+                            HStack(alignment: .firstTextBaseline, spacing: 1) {
+                                Text("\(Int((sleep.performance * 100).rounded()))").font(Typo.number(60))
+                                Text("%").font(Typo.number(22)).foregroundStyle(Palette.secondary)
+                            }
+                            Text(Format.hoursMinutes(sleep.asleep)).font(Typo.label(15, weight: .semibold)).foregroundStyle(Palette.sleep)
                         }
-                        Text("Performance").sectionLabel(size: 11, tracking: 2)
                     }
+                    .frame(maxWidth: 300)
                 }
                 .frame(maxWidth: .infinity)
+                VStack(spacing: 10) {
+                    HStack {
+                        Label(Format.time(sleep.start), systemImage: "moon.fill")
+                        Spacer()
+                        Label(Format.time(sleep.end), systemImage: "sun.max.fill")
+                    }
+                    .font(Typo.label(13, weight: .semibold)).foregroundStyle(Palette.secondary)
+                    HStack(spacing: 14) {
+                        ForEach([SleepStage.deep, .light, .rem, .awake], id: \.self) { stage in
+                            HStack(spacing: 5) { Circle().fill(stage.dialColor).frame(width: 7, height: 7); Text(stage.dialTitle).fixedSize() }
+                        }
+                    }
+                    .font(Typo.label(12, weight: .semibold)).foregroundStyle(Palette.muted)
+                }
+                .padding(.top, -28)
                 Hairline()
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -312,6 +331,26 @@ struct SleepDetailSections: View {
                     }
                 }
             }
+        }
+    }
+}
+
+extension SleepStage {
+    /// Colours used on the night dial (matching the orbit).
+    var dialColor: Color {
+        switch self {
+        case .awake: Palette.awake
+        case .light: Palette.sleep
+        case .deep: Palette.deep
+        case .rem: Palette.rem
+        }
+    }
+    var dialTitle: String {
+        switch self {
+        case .awake: "Awake"
+        case .light: "Light"
+        case .deep: "Deep"
+        case .rem: "REM"
         }
     }
 }

@@ -13,6 +13,8 @@ import CoreBluetooth
     @Published var detections: [DisplayDetection] = []
     @Published var calibration = DisplayCalibration()
     @Published var naps: [DisplayNap] = []
+    /// The last 24 hours of heart rate in 5-minute bins, for the Orbit dial. Empty minutes are left out.
+    @Published var dayTrace: [HRPoint] = []
     var decideNap: ((String, Bool) -> Void)?
     @Published var workoutMetrics: [UUID: DisplayWorkoutMetrics] = [:]
     /// Live calories / strain for the running workout.

@@ -295,6 +295,7 @@ import Combine
             }
         }
         if display.day != day { display.day = day }
+        publishDayTrace(now: now, force: force)
         publishCalibration()
         var lastSleep = sleepSession.flatMap { $0.day >= today - 1 ? Self.display($0.session) : nil }
         lastSleep?.skinState = lastSkinState
@@ -306,6 +307,26 @@ import Combine
             all[workout.id] = DisplayWorkoutMetrics(calories: result.calories, strain: result.strain)
         }
         if display.workoutMetrics != all { display.workoutMetrics = all }
+    }
+
+    private var lastTrace = Date.distantPast
+    /// 24 hours of heart rate in 5-minute bins for the Orbit dial. At most every two minutes unless forced.
+    private func publishDayTrace(now: Date, force: Bool) {
+        guard let display, force || now.timeIntervalSince(lastTrace) >= 120 else { return }
+        lastTrace = now
+        let from = now.addingTimeInterval(-86400)
+        let series = minuteSeries(from: from, to: now)
+        var bins: [HRPoint] = []
+        var index = 0
+        while index < series.count {
+            let slice = series[index..<min(series.count, index + 5)].compactMap { $0 }
+            if !slice.isEmpty {
+                let average = slice.reduce(0.0) { $0 + $1.average } / Double(slice.count)
+                bins.append(HRPoint(date: Date(timeIntervalSince1970: Double(slice[0].minute) * 60), bpm: Int(average.rounded())))
+            }
+            index += 5
+        }
+        if display.dayTrace != bins { display.dayTrace = bins }
     }
 
     /// Days in `[from, to)` with any recorded heart rate or workout.
