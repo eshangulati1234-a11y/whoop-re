@@ -46,9 +46,9 @@ import CoreBluetooth
         self.band = band
         steps.onToday = { [weak self] count in self?.stepsToday = count }
         steps.start()
-        bandLink = band.$liveSamples.sink { [weak self] samples in
-            guard let latest = samples.last else { self?.current = nil; return }
-            self?.ingest(bpm: latest.bpm, at: latest.date)
+        bandLink = band.liveFeed.sink { [weak self] sample in
+            guard let sample else { self?.current = nil; return }
+            self?.ingest(bpm: sample.bpm, at: sample.date)
         }
         #if DEBUG
         if CommandLine.arguments.contains("-previewData") { PreviewData.apply(to: self, band: band) }

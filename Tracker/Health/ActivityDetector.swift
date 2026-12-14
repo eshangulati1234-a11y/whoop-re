@@ -19,18 +19,49 @@ enum ActivityDetector {
         var minutes: Int { Int(endMinute - startMinute) + 1 }
     }
 
-    static func detect(_ series: [MinuteHR?], firstMinute: Int64, maxHR: Int) -> [Candidate] {
-        guard maxHR > 0, !series.isEmpty else { return [] }
-        let threshold = HealthConstants.detectionThreshold * Double(maxHR)
-        func working(_ index: Int) -> Bool { series[index].map { $0.average >= threshold } ?? false }
-        var result: [Candidate] = []
-        var start: Int?, lastWorking = 0, belowRun = 0, idleRun = 0
+    /// The heart rate a minute must reach to count as work.
+    ///
+    /// - Without personal data: 60% of max HR.
+    /// - With a measured resting rate: 40% of heart-rate reserve (zone 1), which tracks fitness.
+    /// - With a quiet-awake rate: at least that plus a margin, so someone who sits at 90–100 bpm is not
+    ///   "exercising" after a coffee. `sensitivity` raises the bar after dismissed detections.
+    static func threshold(maxHR: Int, restingHR: Double? = nil, quietHR: Double? = nil, sensitivity: Double = 0) -> Double {
+        let maximum = Double(maxHR)
+        var value = HealthConstants.detectionThreshold * maximum
+        if let restingHR, restingHR > 30, restingHR < maximum - 30 {
+            value = restingHR + HealthConstants.detectionReserveShare * (maximum - restingHR)
+        }
+        if let quietHR, quietHR > 30 { value = max(value, quietHR + HealthConstants.detectionQuietMargin) }
+        value += max(0, sensitivity)
+        return min(max(value, 0.5 * maximum), 0.75 * maximum)
+    }
 
+    /// - Parameter walks: also report brisk walks (sustained movement, modestly raised heart rate). Calorie
+    ///   accounting passes `false` and counts those minutes as everyday movement instead.
+    static func detect(_ series: [MinuteHR?], firstMinute: Int64, maxHR: Int, restingHR: Double? = nil, quietHR: Double? = nil,
+                       sensitivity: Double = 0, walks: Bool = true) -> [Candidate] {
+        guard maxHR > 0, !series.isEmpty else { return [] }
+        let threshold = threshold(maxHR: maxHR, restingHR: restingHR, quietHR: quietHR, sensitivity: sensitivity)
+        let stillOverride = HealthConstants.detectionStillOverride * Double(maxHR)
+        let walkFloor = quietHR.map { $0 + HealthConstants.detectionWalkMargin } ?? 0.5 * Double(maxHR)
+        /// Raised heart rate with a moving wrist, or brisk walking (sustained movement, modestly raised heart rate).
+        /// A raised heart rate with a perfectly still wrist is stress, heat or caffeine unless it is very high.
+        func cardio(_ index: Int) -> Bool {
+            guard let minute = series[index], minute.average >= threshold else { return false }
+            if let motion = minute.motion, motion < HealthConstants.detectionStillMotion, minute.average < stillOverride { return false }
+            return true
+        }
+        func walking(_ index: Int) -> Bool {
+            guard walks, let minute = series[index], let motion = minute.motion else { return false }
+            return motion >= HealthConstants.detectionWalkMotion && minute.average >= walkFloor
+        }
+        func working(_ index: Int) -> Bool { cardio(index) || walking(index) }
+
+        var ranges: [(from: Int, to: Int, open: Bool)] = []
+        var start: Int?, lastWorking = 0, belowRun = 0, idleRun = 0
         func close(open: Bool) {
             guard let from = start else { return }
-            if lastWorking - from + 1 >= HealthConstants.detectionMinimumMinutes {
-                result.append(candidate(series, from: from, to: lastWorking, firstMinute: firstMinute, maxHR: maxHR, open: open))
-            }
+            ranges.append((from, lastWorking, open))
             start = nil
         }
         for index in series.indices {
@@ -38,7 +69,15 @@ enum ActivityDetector {
                 let lower = max(0, index - HealthConstants.detectionStartWindow + 1)
                 let window = lower...index
                 guard working(index), window.filter(working).count >= HealthConstants.detectionStartHits else { continue }
-                start = window.first(where: working); lastWorking = index; belowRun = 0; idleRun = 0
+                var first = window.first(where: working) ?? index
+                // The warm-up: include the minutes just before where heart rate was already climbing with a moving wrist.
+                var steps = 0
+                while steps < HealthConstants.detectionBacktrackMinutes, first > 0, let previous = series[first - 1], let current = series[first],
+                      previous.average >= threshold - HealthConstants.detectionBacktrackBPM, previous.average <= current.average,
+                      (previous.motion ?? HealthConstants.detectionWalkMotion) >= HealthConstants.detectionStillMotion {
+                    first -= 1; steps += 1
+                }
+                start = first; lastWorking = index; belowRun = 0; idleRun = 0
             } else if working(index) {
                 lastWorking = index; belowRun = 0; idleRun = 0
             } else {
@@ -48,21 +87,52 @@ enum ActivityDetector {
             }
         }
         close(open: true)
-        return result
+
+        // Rest between sets or intervals: short breaks join one session.
+        var merged: [(from: Int, to: Int, open: Bool)] = []
+        for range in ranges {
+            if let last = merged.last, range.from - last.to - 1 <= HealthConstants.detectionMergeGapMinutes {
+                merged[merged.count - 1] = (last.from, range.to, range.open)
+            } else { merged.append(range) }
+        }
+        return merged.compactMap { range in
+            let minutes = range.to - range.from + 1
+            guard minutes >= HealthConstants.detectionMinimumMinutes else { return nil }
+            // A session carried by walking alone needs longer: ten minutes of pottering about is not a workout.
+            let cardioShare = Double((range.from...range.to).filter(cardio).count) / Double(minutes)
+            guard cardioShare >= 0.5 || minutes >= HealthConstants.detectionWalkMinimumMinutes else { return nil }
+            return candidate(series, from: range.from, to: range.to, firstMinute: firstMinute, maxHR: maxHR, open: range.open)
+        }
+    }
+
+    /// Activity type from intensity, heart-rate swings and, where recorded, wrist movement.
+    /// Movement limits are in mean gravity change (milli-g); walking measured about 400. Untuned beyond that.
+    static func classify(average: Double, variability: Double, motion: Double?, maxHR: Int) -> (type: String, confidence: Double) {
+        let ratio = average / Double(maxHR)
+        if let motion {
+            if variability >= 8 && motion < 400 { return ("Strength", 0.6) }
+            if motion >= 550 && ratio >= 0.68 { return ("Running", min(0.9, 0.7 + (ratio - 0.68) * 2)) }
+            if motion >= 200 { return ratio >= 0.75 ? ("Running", 0.55) : ("Walking", 0.75) }
+            if motion < 120 && ratio >= 0.6 && variability < 6 { return ("Cycling", 0.55) }
+            return ("Other", 0.4)
+        }
+        if variability >= 8 { return ("Strength", 0.5) }
+        if ratio >= 0.70 { return ("Running", min(0.9, 0.55 + (ratio - 0.70) * 2)) }
+        if ratio < 0.65 { return ("Walking", 0.5) }
+        return ("Other", 0.3)
     }
 
     private static func candidate(_ series: [MinuteHR?], from: Int, to: Int, firstMinute: Int64, maxHR: Int, open: Bool) -> Candidate {
         let minutes = series[from...to].compactMap { $0 }
         let averages = minutes.map(\.average)
         let average = Stats.mean(averages) ?? 0
-        let ratio = average / Double(maxHR)
         // Mean minute-to-minute change: steady efforts are low, interval-like efforts are high.
         let variability = Stats.mean(zip(averages, averages.dropFirst()).map { abs($1 - $0) }) ?? 0
-        let type: String, confidence: Double
-        if variability >= 8 { type = "Strength"; confidence = 0.5 }
-        else if ratio >= 0.70 { type = "Running"; confidence = min(0.9, 0.55 + (ratio - 0.70) * 2) }
-        else if ratio < 0.65 { type = "Walking"; confidence = 0.5 }
-        else { type = "Other"; confidence = 0.3 }
+        let motions = minutes.compactMap(\.motion)
+        let motion = Double(motions.count) >= 0.6 * Double(max(1, minutes.count)) ? Stats.median(motions) : nil
+        var (type, confidence) = classify(average: average, variability: variability, motion: motion, maxHR: maxHR)
+        // Longer sessions are more certain; measured movement agreeing with the heart rate adds a little.
+        confidence = min(0.95, confidence + min(0.1, Double(max(0, minutes.count - 10)) / 200) + (motion == nil ? 0 : 0.05))
         return Candidate(startMinute: firstMinute + Int64(from), endMinute: firstMinute + Int64(to), average: average,
                          maximum: minutes.map(\.maximum).max() ?? 0, guessedType: type, confidence: confidence, isOpen: open)
     }

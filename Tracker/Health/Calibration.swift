@@ -157,7 +157,7 @@ enum CalibrationEngine {
             let date = Date(timeIntervalSince1970: Double(minute.minute) * 60)
             return excluded.contains(where: { $0.start <= date && date < $0.end }) ? nil : minute
         }
-        return ActivityDetector.detect(masked, firstMinute: firstMinute, maxHR: Int(zones.maximum.rounded())).map { candidate in
+        return ActivityDetector.detect(masked, firstMinute: firstMinute, maxHR: Int(zones.maximum.rounded()), walks: false).map { candidate in
             let minutes = (candidate.startMinute...candidate.endMinute).filter { minute in
                 let index = Int(minute - firstMinute)
                 return index >= 0 && index < masked.count && masked[index] != nil

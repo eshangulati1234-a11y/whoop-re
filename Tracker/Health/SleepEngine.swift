@@ -24,14 +24,15 @@ enum SleepEngine {
 
         // Centred rolling median; `nil` where too little data surrounds the minute.
         let half = HealthConstants.sleepRollingMinutes / 2
+        // Symmetric window (the minute itself plus `half` either side), so edges are not shifted by half a minute.
         let rolling: [Double?] = values.indices.map { index in
-            let window = values[max(0, index - half)..<min(values.count, index + half)].compactMap { $0 }
+            let window = values[max(0, index - half)..<min(values.count, index + half + 1)].compactMap { $0 }
             return window.count >= 3 ? Stats.median(window) : nil
         }
         // Movement over the same window. Minutes without movement data count as still (older records).
         let motions = series.map { $0?.motion }
         let rollingMotion: [Double?] = motions.indices.map { index in
-            let window = motions[max(0, index - half)..<min(motions.count, index + half)].compactMap { $0 }
+            let window = motions[max(0, index - half)..<min(motions.count, index + half + 1)].compactMap { $0 }
             return window.count >= 3 ? Stats.median(window) : nil
         }
         // true = asleep-level (heart rate low and still), false = awake-level, nil = unknown.
@@ -40,10 +41,14 @@ enum SleepEngine {
         }
         let hold = holdMinutes
 
+        // A state holds when it fills the next `hold` minutes, allowing a few contrary minutes: one noisy
+        // minute (a turn in bed, a brief heart-rate blip) used to push onset back by a whole hold window.
         func holds(from index: Int, _ wanted: Bool) -> Bool {
             guard index + hold <= low.count else { return false }
-            let window = low[index..<(index + hold)]
-            return !window.contains(!wanted) && window.compactMap({ $0 }).count >= hold / 2
+            let known = low[index..<(index + hold)].compactMap { $0 }
+            guard known.count >= hold / 2 else { return false }
+            let against = known.filter { $0 != wanted }.count
+            return Double(against) <= HealthConstants.sleepHoldTolerance * Double(known.count)
         }
         // Collect asleep periods as half-open minute index ranges.
         var periods: [Range<Int>] = []
@@ -69,7 +74,62 @@ enum SleepEngine {
                 merged[merged.count - 1] = last.lowerBound..<period.upperBound
             } else { merged.append(period) }
         }
-        return merged.filter { $0.count >= minimumMinutes }.compactMap { build($0, series: series, values: values, firstMinute: firstMinute) }
+        return merged.map { refine($0, series: series, rolling: rolling, threshold: threshold) }
+            .filter { $0.count >= minimumMinutes }
+            .compactMap { build($0, series: series, values: values, firstMinute: firstMinute) }
+    }
+
+    /// Sharpens a period's edges with wrist movement, where it was recorded.
+    ///
+    /// Heart rate falls several minutes after sleep begins, and it can stay low while lying awake in the
+    /// morning. The wrist settles at sleep onset and starts moving again at wake, so movement places both
+    /// edges more precisely (the actigraphy rule: sleep starts with the first sustained still run and ends
+    /// after the last one). Without enough movement data the heart-rate edges are kept as they are.
+    static func refine(_ period: Range<Int>, series: [MinuteHR?], rolling: [Double?], threshold: Double) -> Range<Int> {
+        guard period.count >= 2 * HealthConstants.sleepStillRunMinutes else { return period }
+        let motions = series[period].map { $0?.motion }
+        let measured = motions.compactMap { $0 }
+        guard Double(measured.count) >= HealthConstants.sleepRefineMotionCoverage * Double(period.count),
+              let typical = Stats.median(measured) else { return period }
+        let movingCut = max(HealthConstants.motionFloor, HealthConstants.motionMultiple * typical)
+        func moving(_ index: Int) -> Bool { series[index]?.motion.map { $0 > movingCut } ?? false }
+        let run = HealthConstants.sleepStillRunMinutes
+        var start = period.lowerBound, end = period.upperBound
+
+        // 1. Heart-rate lag: walk back over minutes that were already still while heart rate was falling.
+        let stillCut = min(movingCut, HealthConstants.sleepOnsetStillMotion)
+        let falling = threshold + HealthConstants.sleepDropBPM / 2
+        let lookback = max(0, start - HealthConstants.sleepOnsetLookbackMinutes)
+        while start > lookback {
+            let index = start - 1
+            guard let minute = series[index], let motion = minute.motion, motion <= stillCut,
+                  let level = rolling[index], level < falling else { break }
+            start = index
+        }
+        // 2. Settling in (reading, phone, turning over): sleep starts at the first sustained still run.
+        let settleLimit = min(end - run, start + HealthConstants.sleepSettleSearchMinutes)
+        var candidate = start
+        while candidate <= settleLimit, (candidate..<(candidate + run)).contains(where: moving) { candidate += 1 }
+        if candidate <= settleLimit { start = candidate }
+
+        // 3. Lazy mornings: if the wrist kept moving after the last sustained still run, wake was at that run's end.
+        var stillRun = 0, runTop: Int?
+        var index = end - 1
+        let floor = max(start + run, end - HealthConstants.sleepWakeSearchMinutes)
+        var lastSleep: Int?
+        while index >= floor {
+            if moving(index) { stillRun = 0; runTop = nil }
+            else {
+                if runTop == nil { runTop = index }
+                stillRun += 1
+                if stillRun >= run, let top = runTop { lastSleep = top + 1; break }
+            }
+            index -= 1
+        }
+        if let lastSleep, lastSleep < end, (lastSleep..<end).filter(moving).count >= HealthConstants.sleepWakeMovingMinutes {
+            end = lastSleep
+        }
+        return start < end ? start..<end : period
     }
 
     private static func build(_ night: Range<Int>, series: [MinuteHR?], values: [Double?], firstMinute: Int64) -> SleepSession? {
@@ -101,7 +161,8 @@ enum SleepEngine {
         let coverage = Double(nightValues.count) / Double(night.count)
         let awakeMinutes = awake.filter { $0 }.count
         func date(_ minuteIndex: Int) -> Date { Date(timeIntervalSince1970: Double(firstMinute + Int64(minuteIndex)) * 60) }
-        let stageList = coverage >= HealthConstants.stageMinimumCoverage ? stages(values: Array(values[night]), awake: awake, start: date(night.lowerBound)) : nil
+        let restless: [Bool] = night.map { moving($0) }
+        let stageList = coverage >= HealthConstants.stageMinimumCoverage ? stages(values: Array(values[night]), awake: awake, restless: restless, start: date(night.lowerBound)) : nil
         let skin = Stats.median(night.enumerated().compactMap { offset, minute in awake[offset] ? nil : series[minute]?.skinRaw })
         let asleep = Double(night.count - awakeMinutes) * 60
         var session = SleepSession(
@@ -181,7 +242,9 @@ enum SleepEngine {
     }
 
     /// Experimental: lowest, steadiest stretches → deep; most variable → REM; the rest → light.
-    private static func stages(values: [Double?], awake: [Bool], start: Date) -> [SleepSegment] {
+    /// `restless` minutes (wrist moving, not long enough to be an awakening) are never deep or REM:
+    /// both come with muscle stillness, so movement there is light sleep.
+    private static func stages(values: [Double?], awake: [Bool], restless: [Bool], start: Date) -> [SleepSegment] {
         let count = values.count
         func window(_ index: Int) -> [Double] { values[max(0, index - 5)..<min(count, index + 6)].compactMap { $0 } }
         let smooth = (0..<count).map { Stats.mean(window($0)) }
@@ -192,7 +255,7 @@ enum SleepEngine {
         let remCut = Stats.percentile(asleep.compactMap { spread[$0] }, 0.75) ?? .infinity
         var kinds: [SleepStageKind] = (0..<count).map { index in
             if awake[index] { return .awake }
-            guard let level = smooth[index], let variation = spread[index] else { return .light }
+            guard !restless[index], let level = smooth[index], let variation = spread[index] else { return .light }
             if level <= deepCut && variation <= calmCut { return .deep }
             if variation >= remCut && variation > 0 { return .rem }
             return .light

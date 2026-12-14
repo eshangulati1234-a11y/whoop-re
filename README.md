@@ -10,11 +10,11 @@ Run `xcodegen generate`, open PersonalTracker.xcodeproj, select your signing tea
 
 Native SwiftUI app with a WHOOP-style UI (Home, Sleep, Live, Device). Band connection, length/CRC-validated frame decoding and experimental historical sync are unchanged: sync saves each batch before acknowledging its exact token and supports cancellation and idle timeout. SQLite (schema v3) keeps raw frames, deduplicated heart-rate samples, per-minute live readings, detected activities and sleep sessions.
 
-`HealthEngine` turns that data into what the UI shows: live heart rate, calories, strain, zones, automatic workout detection (with a review prompt and notification), last night's sleep, a recovery estimate, and a lock-screen Live Activity / Dynamic Island for workouts. Foreground and reconnect auto-sync follow `SyncPolicy`; a background refresh task runs a short sync when iOS allows.
+`HealthEngine` turns that data into what the UI shows: live heart rate, calories, strain, zones, automatic workout detection (with a review prompt and notification), last night's sleep, a recovery estimate, and a lock-screen Live Activity / Dynamic Island for workouts. Auto-sync follows `SyncPolicy`: on opening the app and every minute while it is open (if data is over 5 min old), and in the background on any Bluetooth wake (reconnect, wrist or charging event) when data is over 10 min old. A disconnect leaves a pending connect, so iOS wakes the app when the band is back in range (not after a force-quit). A refresh task (about 25 s) and an overnight processing task (up to 3 min) also sync when iOS grants them. The band manager and engines are created at process launch, so a background launch scores sleep and detects workouts too.
 
 **All calories, strain, sleep stages, sleep need and recovery numbers are heart-rate-only estimates, not measurements.** Calories use Keytel (age, weight, sex needed, so a profile is required) plus Mifflin-St Jeor resting burn. Strain is a TRIMP-style load. Sleep is found from a sustained drop in heart rate and its stages are a hypothesis (omitted when coverage is low). Recovery is a z-score against your own recent nights and shows "calibrating" until enough nights exist. Nothing is invented: missing data shows an empty state.
 
-Not verified: behaviour on a physical band, notification actions from a locked device, background refresh timing and battery impact. Storage uses the system SQLite API on the main executor and should move to a dedicated executor before large-scale use. HealthKit, backup and editing of past workouts are not implemented. Only the narrow history-sync command set is enabled. No flash erase, firmware, read-pointer, clock or forced optical writes are exposed.
+Not verified: behaviour on a physical band, notification actions from a locked device, background refresh timing and battery impact. Sync chunks are written on a dedicated queue with their own SQLite connection (ACK only after commit); engines read per-minute aggregates computed in SQLite. HealthKit, backup and editing of past workouts are not implemented. Only the narrow history-sync command set is enabled. No flash erase, firmware, read-pointer, clock or forced optical writes are exposed.
 
 Protocol reference: https://github.com/OpenStrap/research/blob/main/PROTOCOL.md . Public research is not evidence of compatibility with your firmware.
 
@@ -47,3 +47,7 @@ Manual running/cycling/walking/strength/other workouts support pause, resume and
 ## Debug flags (DEBUG builds)
 
 `-previewData` shows every screen populated from in-memory sample data. `-demoHistory` writes two weeks of synthetic history to a throwaway temp directory, runs the real engines over it and simulates live heart rate, so the full pipeline can be seen without a band. Neither touches your real data.
+
+## Developer mode
+
+Tap the version line at the bottom of Device seven times. It shows raw connection status, the band clock, the connection log, live and record diagnostics. Without it the app shows only plain status words.

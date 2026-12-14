@@ -8,6 +8,7 @@ struct HomeView: View {
     @State private var pickedDay: DayPick?
     @State private var showCalendar = false
     @StateObject private var history = DayHistory()
+    @AppStorage("developerMode") private var developerMode = false
 
     private var todaysWorkouts: [Workout] {
         let calendar = Calendar.current
@@ -18,7 +19,7 @@ struct HomeView: View {
         ScrollView {
             VStack(spacing: 20) {
                 header
-                bandConnectionStatus
+                developerStatus
                 WeekPager(history: history, onPick: { pickedDay = DayPick(date: $0) }, onCalendar: { showCalendar = true })
                 ringsCard
                 calibrationSection
@@ -61,37 +62,40 @@ struct HomeView: View {
     // MARK: Header
 
     private var header: some View {
-        HStack(alignment: .bottom) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(Date().formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
-                    .sectionLabel(size: 12, tracking: 2)
-
-            }
+        HStack(alignment: .center, spacing: 8) {
+            Text(Date().formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
+                .font(Typo.label(15, weight: .semibold)).foregroundStyle(Palette.secondary)
             Spacer()
+            statusPill
             batteryChip
         }
     }
 
-    @ViewBuilder private var bandConnectionStatus: some View {
+    /// One word instead of a sentence: the full Bluetooth status lives in Device (and in Developer mode here).
+    @ViewBuilder private var statusPill: some View {
         if band.syncing || (band.hasSavedBand && !band.ready) {
+            let offline = !band.syncing
+            let bluetoothOff = band.status.hasPrefix("Bluetooth")
             Button { router.tab = .device } label: {
-                HStack(alignment: .top, spacing: 8) {
-                    if band.syncing { ProgressView().controlSize(.small) }
-                    else { Image(systemName: "dot.radiowaves.left.and.right") }
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(band.status).font(.subheadline)
-                        if !band.ready, let lastSync = band.lastSync {
-                            Text("Last synced \(lastSync.formatted(.relative(presentation: .named)))")
-                                .font(.caption)
-                        }
-                    }
-                    Spacer(minLength: 0)
+                HStack(spacing: 6) {
+                    if offline { Circle().fill(Palette.muted).frame(width: 7, height: 7) }
+                    else { ProgressView().controlSize(.mini).tint(Palette.strain) }
+                    Text(offline ? (bluetoothOff ? "Bluetooth off" : "Offline") : "Syncing")
+                        .font(Typo.label(13, weight: .semibold)).foregroundStyle(Palette.secondary)
                 }
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 12).frame(height: 32)
+                .background(Palette.raised, in: Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CardPressStyle())
             .accessibilityHint("Opens Device")
+        }
+    }
+
+    @ViewBuilder private var developerStatus: some View {
+        if developerMode {
+            Text(band.status + (band.lastSync.map { " · synced \($0.formatted(.relative(presentation: .named)))" } ?? ""))
+                .font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.muted)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -100,12 +104,12 @@ struct HomeView: View {
             let charging = band.charging == true
             let symbol = charging ? "battery.100.bolt" : percent < 20 ? "battery.25" : percent < 60 ? "battery.50" : "battery.100"
             Button { router.tab = .device } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: symbol).font(.system(size: 16, weight: .semibold)).foregroundStyle(percent < 20 && !charging ? Palette.red : Palette.green)
-                    Text("\(Int(percent.rounded()))%").font(Typo.number(22)).contentTransition(.numericText())
+                HStack(spacing: 6) {
+                    Image(systemName: symbol).font(.system(size: 14, weight: .semibold)).foregroundStyle(percent < 20 && !charging ? Palette.red : Palette.green)
+                    Text("\(Int(percent.rounded()))%").font(Typo.number(15)).contentTransition(.numericText())
                 }
-                .padding(.horizontal, 16)
-                .frame(height: 44)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
                 .background(Palette.raised, in: Capsule())
             }
             .buttonStyle(CardPressStyle())
@@ -216,7 +220,7 @@ struct HomeView: View {
                     } else {
                         Text("—").font(Typo.number(48)).foregroundStyle(Palette.muted)
                         Spacer(minLength: 0)
-                        Text("Add your profile to see calories").font(Typo.body(12, weight: .medium))
+                        Text("Add your profile").font(Typo.body(12, weight: .medium))
                             .foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -236,7 +240,7 @@ struct HomeView: View {
                             .foregroundStyle(store.stepsToday == nil ? Palette.muted : Palette.text)
                     }
                     Spacer()
-                    if store.stepsToday == nil { Text("Allow Motion & Fitness in Settings").font(Typo.body(12)).foregroundStyle(Palette.muted).multilineTextAlignment(.trailing) }
+                    if store.stepsToday == nil { Image(systemName: "lock.fill").font(.system(size: 13)).foregroundStyle(Palette.muted).accessibilityLabel("Motion access is off") }
                 }
             }
             .accessibilityElement(children: .ignore)
@@ -288,7 +292,7 @@ struct HomeView: View {
             if count == 0 {
                 EmptyStateCard(
                     symbol: "figure.run", title: "No activity yet today",
-                    message: "Start a workout, or we'll spot one from your heart rate.",
+                    message: "Workouts appear here automatically.",
                     tint: Palette.strain, actionTitle: "Workouts") { router.presented = .workouts }
             }
         }
@@ -335,7 +339,7 @@ struct HomeView: View {
         } else {
             EmptyStateCard(
                 symbol: "moon.stars", title: "No sleep recorded yet",
-                message: "Wear your band overnight, then open the app in the morning to sync.",
+                message: "Wear your band tonight.",
                 tint: Palette.sleep, actionTitle: "See sleep") { router.tab = .sleep }
         }
     }

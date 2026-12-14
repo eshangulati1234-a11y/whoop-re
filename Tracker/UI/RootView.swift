@@ -31,9 +31,10 @@ enum Presentation: Identifiable, Hashable {
 struct RootView: View {
     @EnvironmentObject private var band: BandManager
     @Environment(\.scenePhase) private var scenePhase
-    // Plain @State: the root must not re-render on every heart-rate tick; child views observe the store.
-    @State private var store = DisplayStore()
-    @State private var health = HealthEngine()
+    // Owned by the app model (created at launch, also for background launches); the root only reads them,
+    // so it does not re-render on every heart-rate tick. Child views observe the store.
+    private var store: DisplayStore { AppModel.shared.store }
+    private var health: HealthEngine { AppModel.shared.health }
     @StateObject private var router = Router()
     @AppStorage("onboardingDone") private var onboardingDone = false
     @State private var showOnboarding = false
@@ -41,7 +42,7 @@ struct RootView: View {
 
     var body: some View {
         TabView(selection: $router.tab) {
-            NativeTabRoot(title: "Home") { HomeView() }
+            NativeTabRoot(title: "Today") { HomeView() }
                 .tabItem { Label("Home", systemImage: "house") }.tag(AppTab.home)
             NativeTabRoot(title: "Sleep") { SleepView() }
                 .tabItem { Label("Sleep", systemImage: "moon") }.tag(AppTab.sleep)
@@ -51,6 +52,7 @@ struct RootView: View {
                 .tabItem { Label("Device", systemImage: "applewatch") }.tag(AppTab.device)
         }
         .modifier(WorkoutAccessory())
+        .preferredColorScheme(.dark)
         .tint(Palette.strain)
         .environmentObject(store)
         .environmentObject(health.personalization)
@@ -85,14 +87,7 @@ struct RootView: View {
             .environmentObject(router)
             
         }
-        .onAppear {
-            store.attach(band)
-            #if DEBUG
-            if DemoData.isEnabled { DemoData.seed(band: band, store: store) }
-            #endif
-            health.attach(band: band, display: store)
-            presentOnboardingIfNeeded()
-        }
+        .onAppear { presentOnboardingIfNeeded() }
         .onChange(of: router.tab, initial: true) { _, _ in syncStreaming() }
         .onChange(of: router.presented) { old, new in
             syncStreaming()

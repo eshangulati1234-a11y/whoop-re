@@ -64,10 +64,10 @@ enum SleepWork {
 
         func minuteSeries(from: Date, to: Date) -> [MinuteHR?] {
             guard to > from else { return [] }
-            let history = (try? store.samples(from: from, to: to)) ?? []
+            let history = (try? store.sampleMinutes(from: from, to: to)) ?? [:]
             let live = (try? store.liveMinutes(from: from, to: to)) ?? []
             let details = (try? store.historyMinutes(from: from, to: to)) ?? [:]
-            return HRTimeline.minuteSeries(history: history, live: live, workoutReadings: input.readings, details: details, from: from, to: to)
+            return HRTimeline.minuteSeries(sampleMinutes: history, live: live, workoutReadings: input.readings, details: details, from: from, to: to)
         }
 
         /// The night ending on `dayStart`, searched from 18:00 the day before to 14:00.

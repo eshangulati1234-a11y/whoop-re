@@ -91,7 +91,6 @@ enum HRTimeline {
         let start = from.timeIntervalSince1970, end = to.timeIntervalSince1970
         guard start.isFinite, end.isFinite, end > start, end - start <= 366 * 86400,
               abs(start) < 1e12, abs(end) < 1e12 else { return [] }
-        let first = Int64(floor(start / 60)), last = Int64(ceil(end / 60))
         var buckets: [Int64: [Int]] = [:]
         var seen = Set<String>()
         for sample in history {
@@ -100,6 +99,16 @@ enum HRTimeline {
                   seen.insert(sample.id).inserted else { continue }
             buckets[Int64(floor(time / 60)), default: []].append(sample.bpm)
         }
+        var minutes: [Int64: MinuteHR] = [:]
+        for (minute, values) in buckets { minutes[minute] = aggregate(minute, values) }
+        return minuteSeries(sampleMinutes: minutes, live: live, workoutReadings: workoutReadings, details: details, from: from, to: to)
+    }
+    /// The same series from history already grouped per minute (`HistoryStore.sampleMinutes`).
+    static func minuteSeries(sampleMinutes: [Int64: MinuteHR], live: [MinuteHR], workoutReadings: [WorkoutReading], details: [Int64: HistoryMinute] = [:], from: Date, to: Date) -> [MinuteHR?] {
+        let start = from.timeIntervalSince1970, end = to.timeIntervalSince1970
+        guard start.isFinite, end.isFinite, end > start, end - start <= 366 * 86400,
+              abs(start) < 1e12, abs(end) < 1e12 else { return [] }
+        let first = Int64(floor(start / 60)), last = Int64(ceil(end / 60))
         // Prefer original history, then persisted live aggregates, then workout fallback.
         // Never give a minute more weight merely because it has several source copies.
         var result: [Int64: MinuteHR] = [:]
@@ -115,8 +124,8 @@ enum HRTimeline {
         for (minute, values) in workoutBuckets where result[minute] == nil {
             result[minute] = aggregate(minute, values)
         }
-        for (minute, values) in buckets {
-            var value = aggregate(minute, values)
+        for (minute, aggregated) in sampleMinutes where minute >= first && minute < last {
+            var value: MinuteHR? = aggregated
             value?.rmssd = result[minute]?.rmssd; value?.validRRCount = result[minute]?.validRRCount
             if let detail = details[minute] { value?.motion = detail.motion; value?.rrPairs = detail.rrPairs; value?.rrSumSquares = detail.rrSumSquares; value?.skinRaw = detail.skinRaw }
             result[minute] = value

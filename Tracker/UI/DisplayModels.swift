@@ -115,8 +115,9 @@ enum SleepStage: CaseIterable {
     }
 }
 
-struct DisplaySleepSegment: Identifiable {
-    var id = UUID()
+struct DisplaySleepSegment: Identifiable, Equatable {
+    /// Stable across recomputes (a fresh UUID each time made every republish look like a change).
+    var id: Date { start }
     var stage: SleepStage
     var start: Date
     var end: Date
@@ -263,3 +264,17 @@ struct DisplayDaySummary {
     var workouts: [Workout]
     var sleep: DisplaySleep?
 }
+
+
+// Equality lets the engine skip republishing unchanged values, so screens only re-render on real changes.
+extension RecoveryBand: Equatable {}
+extension DisplayRecovery: Equatable {}
+extension DisplayCalorieSource: Equatable {}
+extension DisplayCalories: Equatable {}
+extension DisplayDay: Equatable {}
+extension DisplayCalibration: Equatable {}
+extension DisplayNap: Equatable {}
+extension SleepStage: Equatable {}
+extension DisplaySleep: Equatable {}
+extension DisplayWorkoutMetrics: Equatable {}
+extension DisplayDetection: Equatable {}
